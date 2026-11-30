@@ -1,0 +1,4598 @@
+#!/usr/bin/env python3
+"""
+SwiftUI source-level accessibility role linter.
+
+Four checks that a runtime accessibility scanner cannot do, because the
+information they need exists only in the source code — never in the
+accessibility tree the app publishes at runtime, which is all a live scanner
+(A11yInspect's own SwiftUIAccessibilityElement-based workflows) can see:
+
+1. TAP_WITHOUT_ROLE — `.onTapGesture` attached to a view whose modifier chain
+   never adds `.isButton` / `.isLink` / `.isAdjustable` (and especially one
+   that explicitly adds `.isStaticText` instead). SwiftUI does not expose
+   "this view has a tap gesture" to the accessibility tree at all, so once a
+   developer marks such a view `.isStaticText`, the published tree reads as
+   genuinely non-interactive to VoiceOver and to any runtime scanner alike —
+   the source is the only place this defect is still visible.
+
+   When the control's nearby label reads as a link (a URL, or navigational
+   wording like "view "/"learn more"/"documentation") this is reported as
+   LINK_WITHOUT_ROLE instead of TAP_WITHOUT_ROLE, so the Swift side can route
+   it to the link-specific technique IDs (BB40042 missing / BB60050 wrong)
+   instead of the generic ones (BB60038/BB60039) — same FAIL/WARN split,
+   just link-flavored. See reads_as_link() and check_tap_without_role() below.
+
+2. ROLE_WITHOUT_ACTION — the mirror image: a view claims .isButton/.isLink/
+   .isAdjustable, but its `.onTapGesture { ... }` closure is empty once
+   comments are stripped (`.onTapGesture { /* hidden easter egg */ }`).
+   VoiceOver announces it as activatable; double-tapping does nothing.
+   SwiftUI never exposes a tap handler's CONTENT to the accessibility tree
+   either way, so this is just as invisible to a runtime scan as check 1.
+
+3. MISSING_GROUPING — a tappable container (HStack/VStack/etc. with
+   `.onTapGesture` on the whole thing) with two or more Text/Image children
+   and no `.accessibilityElement(children: .combine)` in its chain. VoiceOver
+   swipes through the icon and label as separate, unrelated stops instead of
+   one control. The accessibility tree has no "these were meant to be grouped"
+   marker to read at runtime — only the source shows the container structure.
+
+4. HEADERLESS_SECTION — a `Section { ... }` with no string title and no
+   `header:` view. SwiftUI's accessibility tree has no per-section grouping
+   at all (no "this content belongs to section N" marker), so a runtime scan
+   can only ever say "this SCREEN has no heading anywhere" (see A11yInspect's
+   BB41008) — it can't single out which specific section is missing one when
+   other sections on the same screen do have headers. Only the source shows
+   Section boundaries.
+
+5. POSSIBLE_INVERTED_VALUE (heuristic — expect real false positives) — an
+   `.accessibilityValue(ident ? "A" : "B")` ternary where `ident`'s own name
+   carries no negation, but the TRUE-branch string contains "not"/"off" and
+   the FALSE-branch string doesn't. This is a weak signal: `isExpired ? "Not
+   valid" : "Valid"` is completely correct despite matching the exact same
+   pattern, since "expired" is itself already a negative-flavored condition
+   without literally containing "not"/"un"/"non" in its name. Flag for
+   manual review, never as a confirmed defect.
+
+6. The STATE family — whether an interactive control tells VoiceOver what
+   condition it is currently IN, and keeps telling it after the user acts.
+   Every check here reports one of exactly four outcomes, which the Swift
+   consumer (ElementStateQualityWorkflow) routes to one of four technique
+   IDs: the state is MISSING (`*_WITHOUT_VALUE`), present but INCORRECT
+   (`*_INCORRECT` / STALE_VALUE_ON_TOGGLED_CONTROL / the inverted-wording
+   checks), present but NEVER UPDATED on interaction
+   (`*_NOT_UPDATED_ON_INTERACTION`), or present with an update path this
+   scan cannot follow to the end (`*_UPDATE_UNCONFIRMED`, Validate rather
+   than a guessed Fail).
+
+   Those four outcomes are evaluated across every shape a stateful control
+   takes in these apps, because each shape hides the same bug behind
+   different syntax and needs its own anchor:
+     - boolean toggle — `.onTapGesture { ident.toggle() }` or a real
+       `Button { ident.toggle() } label: {...}` (SwiftUI), an addTarget-wired
+       action calling `ident.toggle()` in a UIControl subclass (UIKit);
+     - selection among many — a `ForEach`/`for (index, item) in
+       items.enumerated()` group whose tap records WHICH sibling is current,
+       where the state rides on `.isSelected` rather than a value string;
+     - conditional enablement — `.disabled(...)` in SwiftUI, the real
+       `isEnabled` property in UIKit, and the hand-written `.notEnabled`
+       trait that contradicts it;
+     - transient busy state — a flag flipped around an async block;
+     - text validity — a field that computes an error and never announces it;
+     - adjustable values — the `.adjustable` trait without a value that moves;
+     - native controls — UIKit announces a UISwitch/UISlider/UIStepper/
+       UISegmentedControl/UIPageControl/UIProgressView's own state for free,
+       so these fire only once a hand-written `accessibilityValue` has
+       REPLACED that live value and then gone stale. UIActivityIndicatorView
+       is the exception: a spinner has no automatic state, so having none at
+       all is itself the defect.
+
+   None of this is visible to a live scan: a value read at one moment looks
+   equally valid whether it is recomputed on every change or was frozen at
+   launch, and a conditionally-set trait whose condition is false right now
+   is indistinguishable from one that is never set at all. Only the source
+   shows which.
+
+Checks 1-4 and 6 report an active, source-verified defect (SEVERITY
+"FAIL"/"WARN"). Check 5 is different in kind — it guesses at CONTENT
+correctness from wording conventions, which the others never need to do — so
+it always reports at reduced confidence; treat it as a lead for a human, not
+a confirmed finding. Where check 6 would have to make the same kind of guess
+(an update path that disappears into a helper, a ternary keyed on a computed
+property this scan cannot open), it reports `*_UPDATE_UNCONFIRMED` instead
+of a Fail, for the same reason.
+
+Usage:
+    python3 source_role_linter.py <directory-or-file> [...]
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+INTERACTIVE_TRAITS = (".isButton", ".isLink", ".isAdjustable")
+
+# Mirrors AccessibilityTraitsWorkflow.swift's containsURL/labelSuggestsNavigation — the live
+# runtime signals validateSwiftUILinkRole uses for its button-present sub-case — so a
+# TAP_WITHOUT_ROLE finding whose nearby label reads as a link can be reported as
+# LINK_WITHOUT_ROLE instead, and routed to the link-specific technique IDs.
+URL_RE = re.compile(r'(https?://|www\.)\S+|\b[a-z0-9-]+\.(?:com|org|net|io|dev|app)\b', re.IGNORECASE)
+NAVIGATION_PHRASES = (
+    "view ", "visit ", "learn more", "read more", "see more",
+    "find out more", "documentation", "privacy policy",
+)
+
+
+def reads_as_link(text):
+    if not text:
+        return False
+    if URL_RE.search(text):
+        return True
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in NAVIGATION_PHRASES)
+
+
+def find_swift_files(paths):
+    files = []
+    for p in paths:
+        path = Path(p)
+        if path.is_dir():
+            files.extend(sorted(path.rglob("*.swift")))
+        elif path.suffix == ".swift":
+            files.append(path)
+    return files
+
+
+def modifier_chain_window(lines, start_idx, max_lines=40):
+    """
+    Lines making up the modifier chain that starts at `start_idx` (the line
+    containing .onTapGesture): the anchor line itself, plus every following
+    line that is either a `.modifier(...)` continuation or nested inside a
+    closure opened earlier in the chain (e.g. the tap gesture's own closure
+    body, or a later modifier's own trailing closure).
+
+    Tracks brace depth explicitly rather than indentation alone. Indentation-
+    only tracking broke on the extremely common Swift style where a closure's
+    closing brace lands at the SAME indent as the line that opened it
+    (`.onTapGesture {` / matching `}` two lines down at that same column) —
+    that brace was indistinguishable from the closing brace of the
+    *enclosing* Section/HStack, so the scan stopped right there and never
+    saw chained modifiers (like `.accessibilityAddTraits(.isButton)`) that
+    followed a few lines later, misreporting a properly-labeled control as
+    having no trait at all.
+
+    While depth > 0 we are inside a closure body OR a still-open parenthesized
+    argument list opened by this chain, where any code may legitimately
+    appear — keep collecting unconditionally. Once depth returns to 0, only a
+    further `.`-continuation extends the chain; a bare closing brace or
+    anything else at that point closes the *enclosing* statement, ending the
+    window.
+
+    Depth counts BOTH braces and parens together. A call like
+    `.gesture(\n    DragGesture(...).onChanged { ... }\n)` opens a paren, not
+    a brace, on the `.gesture(` line itself — brace-only tracking saw depth 0
+    there, so the very next line ("DragGesture(...)...", not "."-prefixed)
+    looked like the end of the chain and the window stopped one line in,
+    before ever reaching the `.accessibilityAdjustableAction` that follows.
+    Counting parens the same way braces are counted keeps the window open
+    until the `.gesture(...)` call's own closing paren is reached.
+    """
+    def depth_delta(text):
+        return (text.count("{") - text.count("}")) + (text.count("(") - text.count(")"))
+
+    window = [(start_idx, lines[start_idx])]
+    depth = depth_delta(lines[start_idx])
+    for i in range(start_idx + 1, min(start_idx + max_lines, len(lines))):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("//"):
+            continue  # comment between modifiers — carries no code
+        if depth > 0:
+            window.append((i, line))
+            depth += depth_delta(line)
+            continue
+        if depth < 0:
+            break  # walked past our own statement's opening brace
+        if stripped.startswith("."):
+            window.append((i, line))
+            depth += depth_delta(line)
+            continue
+        break
+    return window
+
+
+QUOTED_LABEL_RE = re.compile(r'"([^"]{1,60})"')
+
+
+def nearby_label(lines, idx, lookback=15):
+    """
+    Best-effort human-readable name for the control at `idx`: the nearest
+    quoted string on an EARLIER line in the same statement (a
+    Text("Refresh"), Image(systemName: "..."), Label("...", ...), etc.) —
+    purely for display; matching between the runtime scan and this linter's
+    findings is done by file/line, never by this text. Deliberately starts
+    at idx - 1, not idx itself: the anchor line is `.onTapGesture { ... }`,
+    and its own closure body can contain unrelated quoted strings (a
+    `print("click")` placeholder action, say) that read as the control's
+    name but aren't — the control's identifying text is declared before the
+    modifier chain starts, never inside the tap handler's own body.
+    """
+    for j in range(idx - 1, max(idx - lookback, -1), -1):
+        m = QUOTED_LABEL_RE.search(lines[j])
+        if m:
+            return m.group(1)
+    return ""
+
+
+SRC_LINE_CALL_RE = re.compile(r'\.srcLine\s*\(')
+
+
+def check_tap_without_role(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if ".onTapGesture" not in line:
+                continue
+            if line.strip().startswith("//"):
+                continue  # mentioned in prose (a doc comment), not actual code
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window)
+
+            # Whether the tap handler does anything once comments are stripped — same
+            # emptiness test ROLE_WITHOUT_ACTION uses, reused here so the runtime can tell
+            # a decorative image whose tap is a comment-only placeholder (correctly left
+            # alone) from one that genuinely does something (a real missing-role defect).
+            body = extract_tap_gesture_body(lines, i)
+            has_real_action = body is not None and bool(strip_comments_and_whitespace(body))
+            element_label = nearby_label(lines, i)
+
+            # Report the line .srcLine() itself sits on, not the .onTapGesture line —
+            # that's the identifier ("src:<file>:<line>") the app actually tags this
+            # control with at runtime (SourceLineTagging.swift uses #line at .srcLine()'s
+            # own call site), and the two are frequently different lines: a multi-line
+            # .onTapGesture { ... } closure can put several lines between the gesture and
+            # the .srcLine() that follows its closing brace. Reporting the gesture's own
+            # line here silently broke every runtime cross-reference by this linter's
+            # bundled-JSON consumer (AccessibilityTraitsWorkflow.validateBundledSource-
+            # TapFindings), which matches on this exact "<basename>:<line>" identity.
+            reported_index = i
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+
+            if any(t in chain_text for t in INTERACTIVE_TRAITS):
+                # Carries a discrete role already, so this is neither a missing- nor a
+                # wrong-role defect — but .onTapGesture only ever appears on a hand-rolled
+                # control (a real SwiftUI Button never has one), so having SOME role here
+                # doesn't confirm it's the RIGHT one: nothing about .isButton being present
+                # tells us the control doesn't actually behave like a link or an adjustable
+                # value instead. Flag it for a human to confirm — the same VALIDATE-style
+                # spot-check ElementNameQualityWorkflow already does for names that pass
+                # every automated check. Two exclusions: a comment-only placeholder tap has
+                # no real behavior yet to confirm the role against, and a link-shaped label
+                # (reads_as_link) already gets a DEFINITIVE answer from LINK_WITHOUT_ROLE /
+                # the live validateSwiftUILinkRole check — piling a generic "confirm this"
+                # on top of an already-confirmed wrong-role finding would just be noise on
+                # the same element.
+                if has_real_action and not reads_as_link(element_label):
+                    findings.append({
+                        "check": "TAP_ROLE_PRESENT",
+                        "severity": "VALIDATE",
+                        "file": path,
+                        "line": reported_index + 1,
+                        "element": element_label,
+                        "hasRealAction": True,
+                        "detail": "carries a discrete role (.isButton/.isLink/.isAdjustable) and has a real tap action — confirm the chosen role matches what this hand-rolled control represents",
+                    })
+                continue
+
+            if re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)', chain_text):
+                continue  # deliberately removed from the tree — not a mislabeled control
+
+            # A comment-only placeholder tap (`/* open URL */`, `/* refresh action */`) is
+            # not evidence the author intended real interactive behavior here — it's this
+            # codebase's own convention for "not implemented yet". TAP_WITHOUT_ROLE's image
+            # branch already gets this exemption on the Swift side (hasRealAction gates
+            # BB41004); this applies the same reasoning here so a placeholder tap on
+            # non-image text/shapes isn't reported as a missing or wrong role either. A
+            # link-shaped label with a placeholder tap — Text("View documentation")
+            # .onTapGesture { /* open URL */ } — was a confirmed false positive under the
+            # old unconditional version of this check.
+            if not has_real_action:
+                continue
+
+            has_static_text_trait = ".isStaticText" in chain_text
+
+            check_name = "LINK_WITHOUT_ROLE" if reads_as_link(element_label) else "TAP_WITHOUT_ROLE"
+
+            findings.append({
+                "check": check_name,
+                "severity": "FAIL" if has_static_text_trait else "WARN",
+                "file": path,
+                "line": reported_index + 1,
+                "element": element_label,
+                "hasRealAction": has_real_action,
+                "detail": (
+                    "explicitly marked .isStaticText despite the tap gesture right above it"
+                    if has_static_text_trait
+                    else "no .isButton / .isLink / .isAdjustable trait anywhere in its modifier chain"
+                ),
+            })
+    return findings
+
+
+DRAG_GESTURE_RE = re.compile(r'\.gesture\s*\(')
+
+
+def check_drag_without_adjustable(files):
+    """
+    DRAG_WITHOUT_ADJUSTABLE — a view driven by a continuous DragGesture (a hand-built
+    slider/dial the user drags to change a value) with no .accessibilityAdjustableAction
+    anywhere in its modifier chain. Sighted users adjust it by dragging; a VoiceOver user's
+    equivalent is the adjust gesture (swipe up/down), which only exists once
+    .accessibilityAdjustableAction is supplied — no other trait substitutes for it.
+
+    Two outcomes:
+      - the chain also declares a discrete role (.isButton/.isLink) instead → actively
+        wrong: the control is announced as a single-tap-and-done action when double-
+        tapping it does nothing, which reads as broken rather than merely under-described.
+      - no role at all → simply missing, same as TAP_WITHOUT_ROLE's un-marked case.
+
+    Mirrors TAP_WITHOUT_ROLE's shape and reuses the same helpers, but keys on .gesture(
+    with a DragGesture inside it instead of .onTapGesture, and on the presence of
+    .accessibilityAdjustableAction instead of any INTERACTIVE_TRAITS member — a control
+    can carry .isButton (wrong) or .isAdjustable (right) and still lack the actual
+    adjustable ACTION that makes swipe up/down do anything, so trait presence alone
+    isn't the right signal for this specific defect the way it is for TAP_WITHOUT_ROLE.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if not DRAG_GESTURE_RE.search(line):
+                continue
+            if line.strip().startswith("//"):
+                continue
+            # The gesture type is usually declared on the following line(s), not on the
+            # same line as ".gesture(" itself.
+            lookahead = "\n".join(lines[i:min(i + 4, len(lines))])
+            if "DragGesture" not in lookahead:
+                continue
+
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window)
+            if ".accessibilityAdjustableAction" in chain_text:
+                continue  # correctly wired — not a finding
+
+            has_wrong_trait = any(t in chain_text for t in INTERACTIVE_TRAITS)
+
+            reported_index = i
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+
+            findings.append({
+                "check": "DRAG_WITHOUT_ADJUSTABLE",
+                "severity": "FAIL" if has_wrong_trait else "WARN",
+                "file": path,
+                "line": reported_index + 1,
+                "element": nearby_label(lines, i),
+                "detail": (
+                    "marked with a discrete role (.isButton/.isLink) despite responding to a "
+                    "continuous drag gesture — should carry .accessibilityAdjustableAction "
+                    "instead, not a single-tap role"
+                    if has_wrong_trait
+                    else "responds to a continuous drag gesture but has no "
+                    ".accessibilityAdjustableAction — VoiceOver's swipe-up/down adjust "
+                    "gesture does nothing"
+                ),
+            })
+    return findings
+
+
+SECTION_BARE_RE = re.compile(r'^Section\s*\{')
+SECTION_HEADER_TRAILING_RE = re.compile(r'\}\s*header\s*:\s*\{')
+
+
+def check_headerless_sections(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue  # mentioned in prose (a doc comment), not actual code
+            # Only a completely bare `Section {` — `Section("Title") { }` gets
+            # an automatic header from SwiftUI, and `Section(header: ...) { }`
+            # supplies one via the parenthesized form; neither matches this.
+            if not SECTION_BARE_RE.match(stripped):
+                continue
+
+            # Walk forward to this Section's own closing brace, watching for
+            # a trailing `} header: { ... }` attached to it.
+            depth = stripped.count("{") - stripped.count("}")
+            has_trailing_header = False
+            j = i + 1
+            while j < len(lines) and depth > 0 and j < i + 400:
+                depth += lines[j].count("{") - lines[j].count("}")
+                if depth == 0 and SECTION_HEADER_TRAILING_RE.search(lines[j]):
+                    has_trailing_header = True
+                j += 1
+            if has_trailing_header:
+                continue
+
+            findings.append({
+                "check": "HEADERLESS_SECTION",
+                "severity": "FAIL",
+                "file": path,
+                "line": i + 1,
+                "detail": "Section { ... } has no string title and no header: view — nothing for the Headings rotor to land on for this section specifically",
+            })
+    return findings
+
+
+def extract_tap_gesture_body(lines, start_idx, max_lines=15):
+    """
+    The exact source text inside .onTapGesture { ... }'s braces, character-
+    accurate even when the closure spans multiple lines or shares a line
+    with other code (`.onTapGesture { print("click")/* comment */ }`).
+    Returns None if a balanced closing brace isn't found within the lookahead
+    window (shouldn't happen for well-formed Swift, but guards against it).
+    """
+    joined = "\n".join(lines[start_idx:min(start_idx + max_lines, len(lines))])
+    gesture_pos = joined.find(".onTapGesture")
+    if gesture_pos == -1:
+        return None
+    brace_start = joined.find("{", gesture_pos)
+    if brace_start == -1:
+        return None
+    depth = 0
+    for idx in range(brace_start, len(joined)):
+        ch = joined[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return joined[brace_start + 1:idx]
+    return None
+
+
+def strip_comments_and_whitespace(text):
+    """
+    Removes // line comments and /* ... */ block comments (non-nested, which
+    is fine for the short one-line closure bodies these checks examine), then
+    strips whitespace. Empty means the closure has no real statement at all.
+    """
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
+    text = re.sub(r'//[^\n]*', '', text)
+    return text.strip()
+
+
+def check_role_without_action(files):
+    """
+    ROLE_WITHOUT_ACTION — the mirror image of TAP_WITHOUT_ROLE: a view whose
+    modifier chain claims .isButton/.isLink/.isAdjustable, backed by an
+    .onTapGesture whose closure body is empty once comments are stripped out
+    (`.onTapGesture { /* hidden easter egg */ }`). VoiceOver announces this as
+    activatable and offers the double-tap hint — the role is genuinely
+    present — but nothing happens when a user acts on it. That's invisible to
+    a runtime scanner for the same root reason TAP_WITHOUT_ROLE's defect is:
+    SwiftUI never exposes the CONTENT of a tap handler to the accessibility
+    tree, only source code shows whether there's a real statement in there.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if ".onTapGesture" not in line:
+                continue
+            if line.strip().startswith("//"):
+                continue
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window)
+            if not any(t in chain_text for t in INTERACTIVE_TRAITS):
+                continue  # no claimed role here — TAP_WITHOUT_ROLE's territory, not this one
+
+            body = extract_tap_gesture_body(lines, i)
+            if body is None or strip_comments_and_whitespace(body):
+                continue  # unparsed, or a real statement is actually in there
+
+            reported_index = i
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+
+            findings.append({
+                "check": "ROLE_WITHOUT_ACTION",
+                "severity": "FAIL",
+                "file": path,
+                "line": reported_index + 1,
+                "element": nearby_label(lines, i),
+                "detail": "carries an interactive trait (.isButton/.isLink/.isAdjustable) but its tap handler performs no real action — VoiceOver announces this as activatable, but double-tapping does nothing",
+            })
+    return findings
+
+
+CHILD_VIEW_RE = re.compile(r'\b(?:Text|Image|Label)\s*\(')
+
+
+def enclosing_block_lines(lines, anchor_idx, max_lookback=40):
+    """
+    Lines from (roughly) the start of the container/closure that directly
+    encloses the modifier chain beginning at anchor_idx: walk backward
+    tracking brace balance in reverse (a line's '}' increases the running
+    depth, '{' decreases it), stopping once depth goes negative — that's the
+    unmatched opening brace of whatever contains the anchor, whether that's
+    an HStack a few lines up or the closing brace of the tappable container
+    itself sitting directly above the modifier chain.
+    """
+    depth = 0
+    collected = []
+    for i in range(anchor_idx - 1, max(anchor_idx - max_lookback, -1), -1):
+        line = lines[i]
+        depth += line.count("}") - line.count("{")
+        collected.append(line)
+        if depth < 0:
+            break
+    collected.reverse()
+    return collected
+
+
+def container_close_immediately_precedes(lines, anchor_idx, lookback=5):
+    """
+    True when the nearest non-blank line before the modifier chain's anchor
+    is a bare closing brace ("}" and nothing else) — meaning .onTapGesture
+    attaches to the RESULT of a multi-line container expression
+    (`HStack { ... }` / `.onTapGesture { ... }`) rather than being just
+    another link in one individual view's own chain (`Text("+")
+    .clipShape(Circle()).onTapGesture { ... }`). That distinction is what
+    keeps this check off a stepper's separate "−" / count / "+" — each one's
+    own .onTapGesture is preceded by that SAME view's own modifiers
+    (`.clipShape(Circle())`, a `Text(...)` line, etc.), never a bare `}`, so
+    enclosing_block_lines is never even consulted for them. A lone view has
+    nothing to be grouped WITH regardless of how many siblings sit near it in
+    the same container.
+    """
+    for i in range(anchor_idx - 1, max(anchor_idx - lookback, -1), -1):
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+        return stripped == "}"
+    return False
+
+
+def check_missing_grouping(files):
+    """
+    MISSING_GROUPING — a tappable container (HStack/VStack/ZStack with
+    .onTapGesture applied to the whole thing) whose visible content includes
+    two or more Text/Image views, with no .accessibilityElement(...) anywhere
+    in its modifier chain to combine them. Without it, VoiceOver swipes
+    through an icon and its label as separate, seemingly unrelated stops
+    instead of treating the row as one control — same root cause as the
+    other two checks: SwiftUI's accessibility tree has no per-container
+    grouping marker to read at runtime, only the source shows the structure.
+
+    Correctly stays quiet on a single child (nothing to group WITH) and on
+    several individually-tappable siblings inside one shared container (e.g.
+    a stepper's separate "−" / count / "+"): container_close_immediately_
+    precedes gates the whole check on .onTapGesture attaching to a
+    container's closing brace, not to one view's own modifier chain, so
+    those per-child gestures never reach the backward child-counting scan at
+    all — measured against these demo screens, without that gate every
+    stepper button was misreported as a 3-child grouping defect, because the
+    backward scan for "+"'s own .onTapGesture had no closing brace to stop
+    it and walked all the way back through its "−" and count siblings too.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if ".onTapGesture" not in line:
+                continue
+            if line.strip().startswith("//"):
+                continue
+            if not container_close_immediately_precedes(lines, i):
+                continue  # attached to one view's own chain, not a container — nothing to group
+
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window)
+            if re.search(r'\.accessibilityElement\s*\(', chain_text):
+                continue  # already grouped (or explicitly scoped) as one element
+
+            container_text = "\n".join(enclosing_block_lines(lines, i))
+            child_count = len(CHILD_VIEW_RE.findall(container_text))
+            if child_count < 2:
+                continue  # a single child has nothing to be grouped WITH
+
+            reported_index = i
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+
+            findings.append({
+                "check": "MISSING_GROUPING",
+                "severity": "FAIL",
+                "file": path,
+                "line": reported_index + 1,
+                "element": nearby_label(lines, i),
+                "detail": f"tappable container has {child_count} child views (e.g. an icon and a label) but no .accessibilityElement(children: .combine) — VoiceOver reads them as separate, unrelated stops instead of one control",
+            })
+    return findings
+
+
+def nearest_following_src_line(lines, anchor_idx, max_lines=40):
+    """
+    Line index of the first `.srcLine()` call at or after `anchor_idx`, within
+    `max_lines` — the shared correlation mechanism checks 5-8 use so a Swift
+    reader can attach a finding to the live element `.srcLine()` actually
+    tags, the exact same "<basename>:<line>" identity scheme checks 1-4 use
+    (see their own `reported_index` walks over `modifier_chain_window`, which
+    this generalizes for findings that aren't anchored to a single modifier
+    chain).
+    """
+    for i in range(anchor_idx, min(anchor_idx + max_lines, len(lines))):
+        if SRC_LINE_CALL_RE.search(lines[i]):
+            return i
+    return None
+
+
+def references_identifier(text, ident):
+    """
+    True if `text` contains `ident` as a bare word — specifically NOT when
+    preceded by a `.`, since a local variable named `isSelected` and the
+    unrelated SwiftUI trait constant `.isSelected` share the same substring
+    but are different tokens entirely. Without this distinction, checking a
+    trait LIST like `[.isButton, .isSelected]` for the string "isSelected"
+    always finds it — even when the actual per-item CONDITION next to it is
+    hardcoded and never touches the local variable at all.
+    """
+    return re.search(r'(?<!\.)\b' + re.escape(ident) + r'\b', text) is not None
+
+
+def extract_call_arguments(lines, start_idx, paren_idx, max_lines=10):
+    """
+    Character-accurate text inside a call's parentheses, given the exact
+    index of its opening "(" on lines[start_idx] — mirrors
+    extract_tap_gesture_body's brace-matching approach but for a
+    paren-delimited call rather than a brace-delimited closure body.
+    """
+    joined = "\n".join(lines[start_idx:min(start_idx + max_lines, len(lines))])
+    depth = 0
+    for idx in range(paren_idx, len(joined)):
+        ch = joined[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return joined[paren_idx + 1:idx]
+    return joined[paren_idx + 1:]
+
+
+VALUE_TERNARY_RE = re.compile(r'\.accessibilityValue\s*\(\s*(\w+)\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"\s*\)')
+# "off" alongside "not": a switch/toggle's two most common wordings for its negative
+# state are interchangeable for this heuristic's purposes — "On"/"Off" inverted reads
+# exactly as wrong as "Checked"/"Not checked" inverted, and the same TRUE-branch-only
+# asymmetry test (see check_possible_inverted_value's own comment) applies unchanged:
+# a false branch of "Off" (`isExpired ? "Valid" : "Off"`... i.e. the normal, non-inverted
+# shape) is unaffected, since only a NEGATIVE true branch paired with a non-negative
+# false branch is flagged.
+NEGATION_RE = re.compile(r'\bnot\b|\boff\b', re.IGNORECASE)
+TOGGLE_TAP_RE = re.compile(r'\.onTapGesture\s*\{\s*(\w+)\.toggle\(\)\s*\}')
+ACCESSIBILITY_VALUE_CALL_RE = re.compile(r'\.accessibilityValue\s*\(')
+FLAT_STRING_ARG_RE = re.compile(r'^"[^"]*"$')
+BUTTON_OPEN_RE = re.compile(r'^\s*Button\s*\{\s*$')
+
+
+def toggle_tap_anchors(lines):
+    """
+    Yields (ident, window) for every construct whose whole purpose is flipping a boolean
+    via `.toggle()` on interaction — both SwiftUI's typically-single-line `.onTapGesture {
+    ident.toggle() }` (TOGGLE_TAP_RE) and a real `Button { ident.toggle() } label: { ... }`,
+    which is essentially NEVER single-line in practice (the action and label are each their
+    own trailing closure) and so needs its own multi-line scan rather than a per-line regex.
+    Centralizing both anchor shapes here means every check built on this (
+    STALE_VALUE_ON_TOGGLED_CONTROL, STATE_NOT_UPDATED_ON_INTERACTION, STATE_WITHOUT_VALUE)
+    covers a real native Button toggle for free — a genuine, verified gap before this: a
+    `Button { isPlaying.toggle() } label: { Image(...) }` was invisible to all three checks
+    even though it is the exact same toggle-shaped bug they already catch for `.onTapGesture`.
+
+    For the Button case, `window` starts right after the Button's own closing brace, since
+    that is where a real modifier chain (`.accessibilityLabel(...)`, `.srcLine()`, ...) would
+    attach. `class_body_lines`'s plain brace-counting naturally continues through the
+    `} label: {` boundary in the middle (one closing, one opening brace on that line — net
+    zero depth change) without any special-casing, so it correctly returns the WHOLE
+    `Button { ... } label: { ... }` construct as one unit.
+    """
+    results = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith("//"):
+            continue
+        m = TOGGLE_TAP_RE.search(line)
+        if m:
+            results.append((m.group(1), modifier_chain_window(lines, i)))
+            continue
+        if not BUTTON_OPEN_RE.match(line):
+            continue
+        body = class_body_lines(lines, i, max_lines=40)
+        body_text = "\n".join(w[1] for w in body if not w[1].strip().startswith("//"))
+        m2 = IDENT_TOGGLE_RE.search(body_text)
+        if not m2:
+            continue
+        next_idx = body[-1][0] + 1
+        if next_idx >= len(lines):
+            continue
+        results.append((m2.group(1), modifier_chain_window(lines, next_idx)))
+    return results
+
+
+def check_stale_value_on_toggled_control(files):
+    """
+    STALE_VALUE_ON_TOGGLED_CONTROL — a control whose own `.onTapGesture { ident.toggle() }`
+    admits its entire purpose is flipping `ident`, but whose `.accessibilityValue(...)` in
+    the same modifier chain is a flat string literal that never references `ident` at all —
+    a hardcoded "Not checked" sitting right next to a live, toggling `agreedToTerms`.
+    Unlike POSSIBLE_INVERTED_VALUE (which has to guess at wording), there is no guessing
+    here: the value literally cannot ever change, which a runtime scan snapshot alone
+    cannot show (the string it reads at scan time looks exactly as "valid" as a live one).
+    Distinct from UNUSED_STATE_BOOLEAN: that check looks for a LOCAL `let isX = ...`
+    computed nearby; this one looks for a `@State`-level property whose own tap handler
+    toggles it directly, which never produces a local `let` to key off of at all.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for ident, window in toggle_tap_anchors(lines):
+            for idx, w_line in window:
+                if w_line.strip().startswith("//"):
+                    continue
+                m2 = ACCESSIBILITY_VALUE_CALL_RE.search(w_line)
+                if not m2:
+                    continue
+                call_text = extract_call_arguments(lines, idx, m2.end() - 1).strip()
+                if FLAT_STRING_ARG_RE.match(call_text):
+                    reported_index = nearest_following_src_line(lines, idx)
+                    if reported_index is None:
+                        break  # no confirmed anchor — do not guess at an unverified line
+                    findings.append({
+                        "check": "STALE_VALUE_ON_TOGGLED_CONTROL",
+                        "severity": "FAIL",
+                        "file": path,
+                        "line": reported_index + 1,
+                        "element": ident,
+                        "detail": f"this control's own tap handler toggles '{ident}', but accessibilityValue is the fixed string {call_text} — it can never change, so VoiceOver always announces the same value regardless of '{ident}''s actual state",
+                    })
+                break  # only the first accessibilityValue in this chain matters here
+    return findings
+
+
+COMPUTED_PROPERTY_RE = re.compile(r'\bvar\s+(\w+)\s*:\s*[\w<>\[\]?.]+\s*\{')
+
+
+def computed_property_body(lines, name):
+    """
+    Body text of a computed property `var name: Type { … }` declared in this file, or None if
+    there is no such declaration (a function call, a view-model property, anything whose
+    implementation lives elsewhere). A stored property with an observer (`var x = 1 { didSet
+    … }`) is deliberately not matched: the type annotation is what distinguishes a computed
+    property's braces from an observer's.
+    """
+    if not re.fullmatch(r'\w+', name):
+        return None
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("//"):
+            continue
+        m = COMPUTED_PROPERTY_RE.search(line)
+        if m and m.group(1) == name:
+            return "\n".join(w[1] for w in class_body_lines(lines, idx, max_lines=40)
+                             if not w[1].strip().startswith("//"))
+    return None
+
+
+def check_state_not_updated_on_interaction(files):
+    """
+    STATE_NOT_UPDATED_ON_INTERACTION — broader sibling of STALE_VALUE_ON_TOGGLED_CONTROL:
+    that check only catches a FLAT STRING LITERAL value; this one catches the other way a
+    value can fail to track the control it's attached to — an expression that is present
+    and non-trivial, but simply never references the identifier the control's own tap
+    handler toggles (e.g. `.accessibilityValue(someOtherFlag ? "On" : "Off")` next to
+    `.onTapGesture { agreedToTerms.toggle() }` — a real ternary, just keyed on the wrong
+    property). Reuses UNUSED_STATE_BOOLEAN's own `references_identifier` — dot-boundary
+    aware, so `.isSelected` the trait constant is never confused with a bare `isSelected`
+    local — for the same "is this identifier actually used" test, applied here to `ident`
+    instead of a `let`-bound boolean. Deliberately mutually exclusive with
+    STALE_VALUE_ON_TOGGLED_CONTROL: a flat string is also caught by
+    `not references_identifier(...)`, so this only fires when that check's OWN stricter
+    literal match did not, keeping each control's finding under exactly one of the two IDs.
+
+    Two confidence levels share this shape, split by whether the value expression is one
+    this scan can actually read in full:
+    - A TERNARY that doesn't mention `ident` (`otherFlag ? "On" : "Off"`) is something this
+      scan CAN fully evaluate — both branches are right there in the source, and neither
+      touches `ident` — so it stays STATE_NOT_UPDATED_ON_INTERACTION, FAIL.
+    - A bare reference — a computed property, a function call, another view's state
+      (`.accessibilityValue(statusDescription)`) — hides its actual logic somewhere this
+      scan does not follow. It may well read `ident` correctly inside its own
+      implementation; a text search of this one line cannot tell. Confidently failing that
+      would produce exactly the kind of false positive this project has repeatedly guarded
+      against elsewhere (see the reverted ROLE_WITHOUT_ACTION attempt), so this case reports
+      STATE_UPDATE_UNCONFIRMED, VALIDATE, instead — "verify by hand," not "this is wrong."
+
+    Also gated on actually finding a `.srcLine()`-tagged anchor nearby: unlike
+    STALE_VALUE_ON_TOGGLED_CONTROL's `or idx` fallback, a finding with no confirmed anchor
+    is dropped rather than reported against an unverified raw line index, which risks
+    silently attaching to whatever unrelated element happens to sit at that line number.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for ident, window in toggle_tap_anchors(lines):
+            for idx, w_line in window:
+                if w_line.strip().startswith("//"):
+                    continue
+                m2 = ACCESSIBILITY_VALUE_CALL_RE.search(w_line)
+                if not m2:
+                    continue
+                call_text = extract_call_arguments(lines, idx, m2.end() - 1).strip()
+                if FLAT_STRING_ARG_RE.match(call_text):
+                    break  # STALE_VALUE_ON_TOGGLED_CONTROL's territory, not this one
+                if not references_identifier(call_text, ident):
+                    reported_index = nearest_following_src_line(lines, idx)
+                    if reported_index is None:
+                        break  # no confirmed anchor — do not guess at an unverified line
+                    is_confident = "?" in call_text
+                    if not is_confident:
+                        # A bare reference is only unverifiable while its own body is out of
+                        # reach. When the value is a computed property declared in this same
+                        # file, that body IS readable, so resolve one level and answer
+                        # properly instead of asking: a property that reads `ident` is
+                        # correct (SwiftUI re-evaluates it on every render, so the announced
+                        # value really does follow the toggle), and one that does not can
+                        # never update, however plausible the call site looks. Same one-hop
+                        # budget the UIKit checks spend on a helper method, and the same
+                        # reason: one hop is the common idiom, and guessing past what was
+                        # actually read is how false positives get shipped.
+                        body = computed_property_body(lines, call_text)
+                        if body is not None:
+                            if references_identifier(body, ident):
+                                break  # tracks the toggle through the property — correct
+                            is_confident = True
+                    findings.append({
+                        "check": "STATE_NOT_UPDATED_ON_INTERACTION" if is_confident else "STATE_UPDATE_UNCONFIRMED",
+                        "severity": "FAIL" if is_confident else "WARN",
+                        "file": path,
+                        "line": reported_index + 1,
+                        "element": ident,
+                        "detail": (
+                            f"this control's own tap handler toggles '{ident}', but accessibilityValue({call_text}) never references '{ident}' — VoiceOver's announced state does not change when this control is actually interacted with"
+                            if is_confident else
+                            f"this control's own tap handler toggles '{ident}', but accessibilityValue({call_text}) is not a direct expression this scan can verify — if {call_text} does not itself reflect '{ident}''s current state, VoiceOver's announced value will not change when this control is interacted with"
+                        ),
+                    })
+                break  # only the first accessibilityValue in this chain matters here
+    return findings
+
+
+def check_state_without_value(files):
+    """
+    STATE_WITHOUT_VALUE — the confidently-missing counterpart to
+    STALE_VALUE_ON_TOGGLED_CONTROL: a control whose own `.onTapGesture { ident.toggle() }`
+    admits its whole purpose is flipping `ident`'s boolean state, but there is no
+    .accessibilityValue / .isSelected / .notEnabled ANYWHERE in its modifier chain — not
+    even behind a condition that currently evaluates false.
+
+    This is the gap ElementStateQualityWorkflow's own live-tree BB60040 check cannot close:
+    that check only ever sees the CURRENT runtime snapshot, so it cannot tell "this control
+    never communicates state" apart from "this control communicates state conditionally, and
+    the condition just isn't true right now" — e.g. a filter chip correctly wired with
+    `.isSelected` that simply isn't the selected one at scan time, or a busy-button value
+    that is legitimately "" while idle. Both look identical to a value-less control in one
+    live snapshot. Reading the SOURCE instead removes the ambiguity: a state-communicating
+    call anywhere in the chain, even inside a ternary that is false right now, is still
+    visible as code and correctly clears this check, while a control with NO such call
+    anywhere is confidently, unconditionally missing one — hence FAIL, not the live check's
+    Validate.
+
+    Deliberately the same TOGGLE_TAP_RE anchor STALE_VALUE_ON_TOGGLED_CONTROL uses, so the
+    two checks partition the exact same population of controls into "wrong" (a value exists
+    but is provably stale) and "missing" (no value-communicating call exists at all) without
+    overlapping — never both on the same control.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for ident, window in toggle_tap_anchors(lines):
+            chain_text = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            if ACCESSIBILITY_VALUE_CALL_RE.search(chain_text):
+                continue  # a value is set (possibly stale) — STALE_VALUE_ON_TOGGLED_CONTROL's territory
+            if ".isSelected" in chain_text or ".notEnabled" in chain_text:
+                continue  # already conveys state on its own
+            hidden = bool(re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)', chain_text))
+
+            reported_index = window[0][0]
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+
+            findings.append({
+                "check": "STATE_WITHOUT_VALUE",
+                "severity": "FAIL",
+                "file": path,
+                "line": reported_index + 1,
+                "element": ident,
+                "detail": (
+                    f"this control's own tap handler toggles '{ident}', and the control is also marked .accessibilityHidden(true) — it is removed from the accessibility tree entirely, so neither the control nor its state can ever reach VoiceOver"
+                    if hidden else
+                    f"this control's own tap handler toggles '{ident}', but no .accessibilityValue / .isSelected / .notEnabled anywhere in its modifier chain communicates that state to VoiceOver"
+                ),
+            })
+    return findings
+
+
+ASSIGN_TAP_RE = re.compile(r'\.onTapGesture\s*\{\s*(\w+)\s*=\s*(?!=)([^}]+?)\s*\}')
+ACCESSIBILITY_ADD_TRAITS_CALL_RE = re.compile(r'\.accessibilityAddTraits\s*\(')
+LET_ALIAS_RE = re.compile(r'^\s*let\s+(\w+)\s*=\s*(.+)$')
+LITERAL_RHS_RE = re.compile(r'^(?:true|false|nil|"[^"]*"|\d+(?:\.\d+)?)$')
+COMPOUND_CONDITION_RE = re.compile(r'==|!=|<|>|&&|\|\||\.contains\(')
+
+
+def resolve_local_aliases(lines, anchor_idx, ident, lookback=12):
+    """
+    Names of local `let` bindings computed shortly BEFORE `anchor_idx` whose own right-hand
+    side references `ident` — e.g. `let isSelected = selectedFilter == filter` sitting a few
+    lines above `.onTapGesture { selectedFilter = filter }`.
+
+    Needed because a selection group's CORRECT code reads the alias in its trait ternary,
+    never the tracked property itself: `.accessibilityAddTraits(isSelected ? [.isButton,
+    .isSelected] : .isButton)` mentions `isSelected`, not `selectedFilter`. A bare
+    `references_identifier(chain, "selectedFilter")` test would therefore call the
+    reference-correct Pass-tier code broken. Resolves exactly one level of local aliasing —
+    the same single-hop budget check_uikit_state_not_updated_on_interaction already spends
+    on one level of method-call indirection, and for the same reason: one hop is the common
+    idiom, and guessing past what was actually read is how false positives get shipped.
+    """
+    aliases = set()
+    for j in range(max(anchor_idx - lookback, 0), anchor_idx):
+        if lines[j].strip().startswith("//"):
+            continue
+        m = LET_ALIAS_RE.match(lines[j])
+        if not m:
+            continue
+        name, expr = m.group(1), m.group(2)
+        if references_identifier(expr, ident):
+            aliases.add(name)
+    return aliases
+
+
+def within_foreach(lines, anchor_idx, lookback=20):
+    """
+    Whether a `ForEach(` opens within `lookback` lines above `anchor_idx` — the marker that
+    this control is one of several siblings, which is what makes "which one is selected"
+    a meaningful question in the first place. Without this gate, an ordinary one-off
+    `.onTapGesture { showSheet = true }` (a boolean set, not a selection) would be read as
+    a selection group missing its `.isSelected`, on a control where no such trait belongs.
+    """
+    for j in range(max(anchor_idx - lookback, 0), anchor_idx):
+        if lines[j].strip().startswith("//"):
+            continue
+        if "ForEach(" in lines[j]:
+            return True
+    return False
+
+
+def check_selection_state(files):
+    """
+    SELECTION_STATE_* — the selection-among-many counterpart to the toggle-shaped state
+    checks. A `ForEach`-generated row/chip whose own `.onTapGesture { selectedX = item }`
+    records WHICH sibling is now current (an assignment, not a `.toggle()`) has the same
+    four possible state outcomes as a boolean toggle, just expressed through
+    `.accessibilityAddTraits`'s `.isSelected` rather than a value string:
+
+      - no `.isSelected` anywhere in the chain, in any branch → the selection is
+        communicated to nobody (SELECTION_STATE_WITHOUT_VALUE, Fail). A role-only
+        `.accessibilityAddTraits(.isButton)` is exactly this: it names the control's kind
+        and says nothing about which of the siblings is chosen.
+      - `.isSelected` applied UNCONDITIONALLY inside the loop → every sibling claims to be
+        selected simultaneously, which is not a state a single-select group can ever
+        actually be in (SELECTION_STATE_INCORRECT, Fail). Provable from the loop context
+        alone, the way STALE_VALUE_ON_TOGGLED_CONTROL's flat literal is provable from the
+        `.toggle()` next to it.
+      - a ternary whose condition this scan can read in full, referencing neither the
+        assigned property nor any local alias derived from it (`filter == filters.first` —
+        a real, readable comparison, just keyed on a constant instead of the live
+        selection) → SELECTION_STATE_NOT_UPDATED_ON_INTERACTION, Fail.
+      - a ternary on a bare identifier this scan could not resolve to a local alias (a
+        computed property whose own body it does not open) → SELECTION_STATE_UPDATE_
+        UNCONFIRMED, Validate. Same "verify, don't guess" split STATE_UPDATE_UNCONFIRMED
+        draws between a fully-readable ternary and a bare reference.
+
+    Mutually exclusive with the TOGGLE_TAP_RE family by construction: an assignment
+    (`selectedFilter = filter`) and a `.toggle()` call are different syntax, so no control
+    can ever match both anchors.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            m = ASSIGN_TAP_RE.search(line)
+            if not m:
+                continue
+            ident, assigned = m.group(1), m.group(2).strip()
+            if LITERAL_RHS_RE.match(assigned):
+                continue  # setting a flag to a constant, not recording which sibling is current
+            if not within_foreach(lines, i):
+                continue  # a lone control has no siblings to be selected among
+
+            linked = {ident} | resolve_local_aliases(lines, i, ident)
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+
+            reported_index = None
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+            if reported_index is None:
+                continue  # no confirmed anchor — do not guess at an unverified line
+
+            trait_call = None
+            for idx, w_line in window:
+                if w_line.strip().startswith("//"):
+                    continue
+                m2 = ACCESSIBILITY_ADD_TRAITS_CALL_RE.search(w_line)
+                if m2:
+                    trait_call = extract_call_arguments(lines, idx, m2.end() - 1).strip()
+                    break
+
+            if trait_call is None:
+                if ".isSelected" in chain_text:
+                    continue  # conveyed some other way — not this check's shape
+                check, severity, detail = (
+                    "SELECTION_STATE_WITHOUT_VALUE", "FAIL",
+                    f"tapping this control records the current selection in '{ident}', but nothing in its modifier chain ever adds .isSelected — every sibling in this group is announced identically, so which one is chosen is unknowable",
+                )
+            elif "?" not in trait_call:
+                if ".isSelected" in trait_call:
+                    check, severity, detail = (
+                        "SELECTION_STATE_INCORRECT", "FAIL",
+                        f"accessibilityAddTraits({trait_call}) applies .isSelected unconditionally to every sibling this loop builds, while tapping one records a single current selection in '{ident}' — a single-select group announcing all of its options as selected at once",
+                    )
+                else:
+                    check, severity, detail = (
+                        "SELECTION_STATE_WITHOUT_VALUE", "FAIL",
+                        f"accessibilityAddTraits({trait_call}) is unconditional and carries no .isSelected, but tapping this control records the current selection in '{ident}' — the trait names the control's kind and never says which sibling is chosen",
+                    )
+            else:
+                condition = trait_call.split("?", 1)[0].strip()
+                if any(references_identifier(condition, name) for name in linked):
+                    continue  # tracks the live selection, directly or through one local alias
+                if COMPOUND_CONDITION_RE.search(condition):
+                    check, severity, detail = (
+                        "SELECTION_STATE_NOT_UPDATED_ON_INTERACTION", "FAIL",
+                        f"accessibilityAddTraits({trait_call})'s condition references neither '{ident}' nor any local value derived from it, so .isSelected can never follow the selection this control's own tap handler records",
+                    )
+                else:
+                    check, severity, detail = (
+                        "SELECTION_STATE_UPDATE_UNCONFIRMED", "WARN",
+                        f"accessibilityAddTraits({trait_call}) is keyed on '{condition}', which this scan cannot resolve to '{ident}' or to any local value derived from it — verify that '{condition}' really does track the selection this control records",
+                    )
+
+            findings.append({
+                "check": check,
+                "severity": severity,
+                "file": path,
+                "line": reported_index + 1,
+                "element": ident,
+                "detail": detail,
+            })
+    return findings
+
+
+BUTTON_CONSTRUCT_RE = re.compile(r'^\s*Button\s*[\({]')
+GUARD_FLAG_RE = re.compile(r'\bguard\s+!?(\w+)\s+else\b')
+OPACITY_TERNARY_RE = re.compile(r'\.opacity\s*\(\s*!?(\w+)\s*\?')
+DISABLED_CALL_RE = re.compile(r'\.disabled\s*\(')
+
+
+def button_construct(lines, start_idx):
+    """
+    (construct_lines, chain_window) for a Button beginning at `start_idx` — the construct
+    itself (action closure plus any `label: { ... }` closure, which plain brace-counting
+    walks through as one unit) and the modifier chain that attaches after it closes. The
+    two halves matter for different reasons: a Button's INTENT lives in its action body
+    (a guard, a busy flag, an async block) while its accessibility state lives in the
+    chain, and neither half alone is enough to judge the control.
+    """
+    body = class_body_lines(lines, start_idx, max_lines=40)
+    construct_text = "\n".join(w[1] for w in body if not w[1].strip().startswith("//"))
+    next_idx = body[-1][0] + 1
+    window = modifier_chain_window(lines, next_idx) if next_idx < len(lines) else []
+    return construct_text, window
+
+
+def check_disabled_state(files):
+    """
+    DISABLED_STATE_WITHOUT_VALUE — a Button whose own code says its availability is
+    conditional, with no `.disabled(...)` anywhere in its chain to say the same thing to
+    VoiceOver. Two positive signals, both read from real code rather than guessed at:
+      - `guard <flag> else { return }` as the action's own bail-out — the button politely
+        does nothing while the form is invalid, and
+      - `.opacity(<flag> ? ... : ...)` in the chain — dimming it visually, which is exactly
+        the "disabled look without the disabled state" this check exists for.
+
+    `.disabled(...)` is the only modifier that produces the .notEnabled trait, and nothing
+    substitutes for it: a dimmed-but-enabled button is announced as a normal, actionable
+    control, so a VoiceOver user activates it and gets silence back.
+
+    Deliberately requires one of those two positive signals rather than firing on every
+    Button lacking `.disabled(...)` — most buttons are unconditionally available and
+    correctly say nothing about enablement, and flagging those would repeat the mistake
+    the reverted ROLE_WITHOUT_ACTION attempt made. The cost is real and accepted: a button
+    that is silently inert with no guard and no dimming (a comment-only action body) has
+    no signal separating it from a decorative placeholder, so it is left alone.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//") or not BUTTON_CONSTRUCT_RE.match(line):
+                continue
+            construct_text, window = button_construct(lines, i)
+            if not window:
+                continue
+            chain_text = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            if DISABLED_CALL_RE.search(chain_text):
+                continue  # correctly wired — .disabled() carries .notEnabled for free
+
+            guard_match = GUARD_FLAG_RE.search(construct_text)
+            opacity_match = OPACITY_TERNARY_RE.search(chain_text)
+            if not guard_match and not opacity_match:
+                continue  # nothing says this control's availability is conditional
+            flag = (guard_match or opacity_match).group(1)
+
+            reported_index = None
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+            if reported_index is None:
+                continue
+
+            findings.append({
+                "check": "DISABLED_STATE_WITHOUT_VALUE",
+                "severity": "FAIL",
+                "file": path,
+                "line": reported_index + 1,
+                "element": flag,
+                "detail": (
+                    f"this button's availability is conditional on '{flag}' — it "
+                    + ("guards its own action against it" if guard_match else "is dimmed with .opacity() when it is false")
+                    + ", but no .disabled(...) anywhere in its chain gives it the .notEnabled trait, so VoiceOver announces a fully available control and a user who activates it gets silence"
+                ),
+            })
+    return findings
+
+
+BUSY_FLAG_ASSIGN_RE = re.compile(
+    r'\b(is(?:Submitting|Busy|Loading|Saving|Sending|Uploading|Downloading|Refreshing|Fetching)\w*)\s*=\s*true\b'
+)
+ASYNC_BLOCK_RE = re.compile(r'DispatchQueue\.main\.asyncAfter|DispatchQueue\.global|Task\s*\{|Task\.detached|\bawait\s')
+
+
+def check_busy_state(files):
+    """
+    BUSY_STATE_* — a Button that kicks off asynchronous work and flips a busy flag while it
+    runs, with nothing in its own chain tying that flag to an accessibility state. A
+    spinner appearing does not move VoiceOver focus and carries no state of its own, so
+    unless the flag reaches `.disabled(flag)` (which announces "dimmed" and blocks a second
+    submit) or an `.accessibilityValue` that reads it, a VoiceOver user gets no signal that
+    anything is in flight — the control announces exactly what it announced before the tap,
+    and again when the work finishes.
+
+    Anchored on the flag itself (`isSubmitting = true` and friends) plus an async block in
+    the same action body, so it only ever fires on a control that genuinely has a transient
+    busy state, never on an ordinary button. A value or disabled expression this scan cannot
+    read in full reports BUSY_STATE_UPDATE_UNCONFIRMED, Validate, on the same principle as
+    STATE_UPDATE_UNCONFIRMED.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//") or not BUTTON_CONSTRUCT_RE.match(line):
+                continue
+            construct_text, window = button_construct(lines, i)
+            if not window:
+                continue
+            flag_match = BUSY_FLAG_ASSIGN_RE.search(construct_text)
+            if not flag_match or not ASYNC_BLOCK_RE.search(construct_text):
+                continue  # not a busy-state control at all
+            flag = flag_match.group(1)
+
+            chain_text = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            state_calls = []
+            for idx, w_line in window:
+                if w_line.strip().startswith("//"):
+                    continue
+                for regex in (DISABLED_CALL_RE, ACCESSIBILITY_VALUE_CALL_RE):
+                    m2 = regex.search(w_line)
+                    if m2:
+                        state_calls.append(extract_call_arguments(lines, idx, m2.end() - 1).strip())
+
+            if any(references_identifier(c, flag) for c in state_calls):
+                continue  # the busy flag genuinely reaches an accessibility state
+
+            reported_index = None
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+            if reported_index is None:
+                continue
+
+            unresolved = [c for c in state_calls if not FLAT_STRING_ARG_RE.match(c)]
+            if unresolved:
+                check, severity = "BUSY_STATE_UPDATE_UNCONFIRMED", "WARN"
+                detail = (
+                    f"this button sets '{flag}' while async work runs, and its chain does carry state "
+                    f"({', '.join(unresolved)}) — but none of it references '{flag}', and this scan cannot read "
+                    f"far enough to confirm the busy state ever reaches VoiceOver; verify by hand"
+                )
+            else:
+                check, severity = "BUSY_STATE_WITHOUT_VALUE", "FAIL"
+                detail = (
+                    f"this button sets '{flag}' while async work runs, but no .disabled({flag}) and no "
+                    f".accessibilityValue reading '{flag}' anywhere in its chain — the spinner is the only cue, "
+                    f"and a spinner is invisible to VoiceOver, so nothing announces that work started or finished"
+                )
+
+            findings.append({
+                "check": check,
+                "severity": severity,
+                "file": path,
+                "line": reported_index + 1,
+                "element": flag,
+                "detail": detail,
+            })
+    return findings
+
+
+TEXTFIELD_RE = re.compile(r'\bTextField\s*\(')
+ON_CHANGE_RE = re.compile(r'\.onChange\s*\(\s*of:\s*(\w+)\s*\)')
+ERROR_ASSIGN_RE = re.compile(r'^\s*(\w*[Ee]rror\w*)\s*=\s*(?!=)')
+
+
+def check_text_validation_state(files):
+    """
+    TEXT_VALIDATION_STATE_* — a TextField that validates itself (an `.onChange(of:)` that
+    computes an error) without exposing the result as accessibility state. The error text
+    rendered below the field is a separate element a user reaches only by swiping PAST the
+    field, and the red border around it is a colour-only cue, so the field itself has to
+    carry its own validity: an `.accessibilityValue` that reads the error (or the entered
+    text when there is none) is what gets re-read every time focus returns to the field.
+
+      - no `.accessibilityValue` at all → TEXT_VALIDATION_STATE_WITHOUT_VALUE, Fail.
+      - a flat string literal (`.accessibilityValue("Empty")`) → the value cannot ever
+        reflect either the typed text or the error, and it OVERWRITES what the field would
+        otherwise have announced → TEXT_VALIDATION_STATE_INCORRECT, Fail.
+      - an expression reading the bound text or the error property → correct.
+      - any other expression → Validate, not a confident Fail.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//") or not TEXTFIELD_RE.search(line):
+                continue
+            window = modifier_chain_window(lines, i)
+            chain_text = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            m = ON_CHANGE_RE.search(chain_text)
+            if not m:
+                continue  # not a self-validating field — nothing to report state about
+            tracked = {m.group(1)}
+            for _, w_line in window:
+                m2 = ERROR_ASSIGN_RE.match(w_line)
+                if m2:
+                    tracked.add(m2.group(1))
+
+            reported_index = None
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    reported_index = idx
+                    break
+            if reported_index is None:
+                continue
+
+            value_call = None
+            for idx, w_line in window:
+                if w_line.strip().startswith("//"):
+                    continue
+                m3 = ACCESSIBILITY_VALUE_CALL_RE.search(w_line)
+                if m3:
+                    value_call = extract_call_arguments(lines, idx, m3.end() - 1).strip()
+                    break
+
+            if value_call is None:
+                check, severity = "TEXT_VALIDATION_STATE_WITHOUT_VALUE", "FAIL"
+                detail = (
+                    f"this field validates itself on every change of '{m.group(1)}', but has no "
+                    f".accessibilityValue — the error text below it is a separate element reachable only by "
+                    f"swiping past the field, so the field itself announces nothing about its own validity"
+                )
+            elif FLAT_STRING_ARG_RE.match(value_call):
+                check, severity = "TEXT_VALIDATION_STATE_INCORRECT", "FAIL"
+                detail = (
+                    f"accessibilityValue is the fixed string {value_call}, which replaces what this field would "
+                    f"otherwise announce and can never reflect either the entered text or the validation error "
+                    f"computed from '{m.group(1)}'"
+                )
+            elif any(references_identifier(value_call, name) for name in tracked):
+                continue  # reads the entered text and/or the error — correct
+            else:
+                check, severity = "TEXT_VALIDATION_STATE_UPDATE_UNCONFIRMED", "WARN"
+                detail = (
+                    f"accessibilityValue({value_call}) references neither '{m.group(1)}' nor the error this "
+                    f"field computes from it — verify it really does announce the field's own validity"
+                )
+
+            findings.append({
+                "check": check,
+                "severity": severity,
+                "file": path,
+                "line": reported_index + 1,
+                "element": m.group(1),
+                "detail": detail,
+            })
+    return findings
+
+
+def class_body_lines(lines, start_idx, max_lines=400):
+    """
+    Lines of the type body starting at `start_idx` (a `class X ... {` / `func f() {` line)
+    through its matching closing brace, tracked by brace depth — the forward-scanning
+    counterpart to `enclosing_block_lines`'s backward walk. UIKit's imperative style has no
+    modifier-chain window to anchor state checks on the way `.onTapGesture` does in SwiftUI:
+    a control's initial accessibility setup commonly lives in `init()` while a later action
+    method updates it, so the checks that use this scan a whole type or method body rather
+    than a handful of chained lines.
+    """
+    depth = lines[start_idx].count("{") - lines[start_idx].count("}")
+    body = [(start_idx, lines[start_idx])]
+    i = start_idx + 1
+    while i < len(lines) and i < start_idx + max_lines and depth > 0:
+        body.append((i, lines[i]))
+        depth += lines[i].count("{") - lines[i].count("}")
+        i += 1
+    return body
+
+
+UIKIT_CONTROL_CLASS_RE = re.compile(r'\bclass\s+(\w+)\s*:\s*UI(?:Control|View)\b')
+# No leading-dot requirement: a UIControl subclass commonly wires its OWN action on itself
+# from inside init() — `addTarget(self, action: #selector(toggle), for: .touchUpInside)`,
+# implicitly `self.addTarget(...)` with Swift's optional `self.` — which has no receiver
+# before the call at all, unlike `button.addTarget(...)` wiring a CHILD control.
+UIKIT_ADD_TARGET_RE = re.compile(r'(?:\w+\.)?addTarget\s*\(\s*self\s*,\s*action:\s*#selector\((\w+)')
+IDENT_TOGGLE_RE = re.compile(r'\b(\w+)\.toggle\(\)')
+# Naming heuristic for a second level of call indirection worth flagging as unconfirmed
+# rather than silently treating as a dead end — same "trust the convention, don't
+# simulate the code" approach POSSIBLE_INVERTED_VALUE and PREMATURE_COMPLETION_ANNOUNCEMENT
+# already use elsewhere in this file.
+UPDATE_HELPER_NAME_RE = re.compile(r'update|accessib|refresh|sync', re.IGNORECASE)
+
+
+def instantiation_src_lines(lines, class_name):
+    """
+    Every `.srcLine()`-tagged instantiation of `class_name` in this file.
+
+    A private helper control class is commonly instantiated more than once on one screen —
+    `FailChipRow` builds both the filter chip and the favourite toggle — and each instance is
+    its own live element that a VoiceOver user meets separately. A finding reported at only
+    the first instantiation leaves every other instance of the same broken control invisible
+    in the report, so all of them are reported. (Repeated ASSIGNMENTS inside one class body
+    are still collapsed to a single finding by the checks themselves — that really is one bug
+    written twice.)
+    """
+    pattern = re.compile(r'=\s*' + re.escape(class_name) + r'\s*\(')
+    found = []
+    for j, line in enumerate(lines):
+        if line.strip().startswith("//"):
+            continue
+        if pattern.search(line):
+            idx = nearest_following_src_line(lines, j, max_lines=15)
+            if idx is not None:
+                found.append(idx)
+    return found
+
+
+def check_uikit_state_without_value(files):
+    """
+    UIKIT_STATE_WITHOUT_VALUE — the UIKit counterpart to STATE_WITHOUT_VALUE. UIKit has no
+    `.onTapGesture` modifier chain to anchor on; instead a custom UIControl subclass wires
+    `addTarget(self, action: #selector(someAction), for: .touchUpInside)` to a method whose
+    body calls `ident.toggle()`, admitting the control's whole purpose is flipping `ident`'s
+    boolean state. This scans the WHOLE class body — not a short window, which doesn't exist
+    in UIKit's imperative style, since the initial accessibility setup commonly lives in
+    init() while the action method updates it later — for that combination, then checks
+    whether `accessibilityValue = ...`, `.selected` (trait insert/remove), or `.notEnabled`
+    appears anywhere in the class at all. None anywhere means confidently missing, the same
+    FAIL-level confidence STATE_WITHOUT_VALUE has and for the same reason: reading the
+    source sees a conditionally-set value even when its condition is false right now, which
+    a live scan of the class's OWN accessibilityValue property cannot.
+
+    The finding is reported where the class is actually INSTANTIATED and `.srcLine()`-tagged
+    (e.g. `private let disclosureRow = FailDisclosureRow(...).srcLine()` in a view
+    controller), not at the type definition itself — a private helper type's own body has
+    nothing for `.srcLine()` to tag, and this app's own SourceLineTagging.swift documents
+    that convention (tag the property declaration, not the type).
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = UIKIT_CONTROL_CLASS_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            class_name = m.group(1)
+            body = class_body_lines(lines, i)
+            body_text = "\n".join(w[1] for w in body if not w[1].strip().startswith("//"))
+
+            add_target_match = UIKIT_ADD_TARGET_RE.search(body_text)
+            if not add_target_match:
+                continue  # no wired action at all
+            action_name = add_target_match.group(1)
+
+            action_body = None
+            for idx, w_line in body:
+                if re.search(r'func\s+' + re.escape(action_name) + r'\s*\(', w_line):
+                    action_body = "\n".join(w2[1] for w2 in class_body_lines(lines, idx))
+                    break
+            if action_body is None:
+                continue  # couldn't locate the wired method's own body
+
+            toggle_match = IDENT_TOGGLE_RE.search(action_body)
+            if not toggle_match:
+                continue  # this action doesn't toggle a boolean — not this check's shape
+
+            if re.search(r'\baccessibilityValue\s*=', body_text):
+                continue
+            if ".selected" in body_text or ".notEnabled" in body_text:
+                continue
+
+            for report_index in instantiation_src_lines(lines, class_name):
+                findings.append({
+                    "check": "UIKIT_STATE_WITHOUT_VALUE",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": toggle_match.group(1),
+                    "detail": f"this control's own action ({action_name}) toggles '{toggle_match.group(1)}', but no accessibilityValue / .selected / .notEnabled anywhere in {class_name} communicates that state to VoiceOver",
+                })
+    return findings
+
+
+def check_uikit_state_not_updated_on_interaction(files):
+    """
+    UIKIT_STATE_NOT_UPDATED_ON_INTERACTION — the UIKit counterpart to
+    STATE_NOT_UPDATED_ON_INTERACTION, and the broader sibling of
+    UIKIT_STATE_WITHOUT_VALUE: that check requires NO accessibility state-setting code
+    anywhere in the class; this one requires the OPPOSITE precondition — the class DOES set
+    accessibilityValue/.selected/.notEnabled somewhere (commonly in init(), setting the
+    control's initial appearance) — but the wired action method itself contains NONE of
+    that. UIKit's imperative style makes this a distinct, common bug shape a modifier-chain
+    check can't see: `accessibilityValue = "Not checked"` set once in init and never touched
+    again in toggle() looks, from a live scan at any single moment, identical to a correctly
+    wired control that simply hasn't been tapped yet — reading the source is what shows the
+    action method never updates it at all, no matter how many times the control is tapped.
+
+    Follows exactly one level of call indirection (the action method delegating the real
+    update to a helper, e.g. `toggle() { isChecked.toggle(); updateAccessibility() }` — an
+    idiomatic refactor, confirmed on AccessibleStatePassUIKit.swift's own PassDisclosureRow).
+    If that ONE helper still doesn't touch accessibility state itself, but its own body
+    delegates further to something with an update/accessibility/refresh/sync-sounding name
+    this check does not also open — a second level of indirection — that further call may
+    well be exactly where the real update happens; confidently asserting FAIL past what was
+    actually read would risk the same kind of false positive the one-level-indirection fix
+    itself was added to prevent. That case reports UIKIT_STATE_UPDATE_UNCONFIRMED, VALIDATE,
+    instead — "verify by hand" rather than "this is wrong." Only a genuine dead end — no
+    state-update code anywhere reachable within what this check actually opens — stays FAIL.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = UIKIT_CONTROL_CLASS_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            class_name = m.group(1)
+            body = class_body_lines(lines, i)
+            body_text = "\n".join(w[1] for w in body if not w[1].strip().startswith("//"))
+
+            add_target_match = UIKIT_ADD_TARGET_RE.search(body_text)
+            if not add_target_match:
+                continue
+            action_name = add_target_match.group(1)
+
+            action_body = None
+            for idx, w_line in body:
+                if re.search(r'func\s+' + re.escape(action_name) + r'\s*\(', w_line):
+                    action_body = "\n".join(w2[1] for w2 in class_body_lines(lines, idx))
+                    break
+            if action_body is None:
+                continue
+
+            toggle_match = IDENT_TOGGLE_RE.search(action_body)
+            if not toggle_match:
+                continue
+
+            class_has_state_update = (
+                re.search(r'\baccessibilityValue\s*=', body_text)
+                or ".selected" in body_text or ".notEnabled" in body_text
+            )
+            if not class_has_state_update:
+                continue  # nothing anywhere — UIKIT_STATE_WITHOUT_VALUE's territory
+
+            action_has_state_update = (
+                re.search(r'\baccessibilityValue\s*=', action_body)
+                or ".selected" in action_body or ".notEnabled" in action_body
+            )
+            inconclusive = False
+            if not action_has_state_update:
+                # One level of call indirection: delegating the actual update to a
+                # dedicated helper (`toggle() { ...; updateAccessibility() }`) is an
+                # idiomatic, common refactor, not a defect — confirmed on
+                # AccessibleStatePassUIKit.swift's own PassDisclosureRow, which does
+                # exactly this and must not be flagged.
+                for called_name in set(re.findall(r'\b(\w+)\(\)', action_body)):
+                    if called_name == action_name:
+                        continue
+                    for idx2, w_line2 in body:
+                        if re.search(r'func\s+' + re.escape(called_name) + r'\s*\(', w_line2):
+                            helper_body = "\n".join(w3[1] for w3 in class_body_lines(lines, idx2))
+                            if (re.search(r'\baccessibilityValue\s*=', helper_body)
+                                    or ".selected" in helper_body or ".notEnabled" in helper_body):
+                                action_has_state_update = True
+                            elif UPDATE_HELPER_NAME_RE.search(
+                                " ".join(re.findall(r'\b(\w+)\(\)', helper_body))
+                            ):
+                                # The helper itself delegates further, to something
+                                # named like an update/accessibility/refresh/sync
+                                # step this check does not also open — a second level
+                                # of indirection that may well be where the real
+                                # update lives. Not confidently missing; verify by hand.
+                                inconclusive = True
+                            break
+                    if action_has_state_update:
+                        break
+            if action_has_state_update:
+                continue  # the action (directly or via a called helper) keeps it in sync
+
+            for report_index in instantiation_src_lines(lines, class_name):
+                findings.append({
+                    "check": "UIKIT_STATE_UPDATE_UNCONFIRMED" if inconclusive else "UIKIT_STATE_NOT_UPDATED_ON_INTERACTION",
+                    "severity": "WARN" if inconclusive else "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": toggle_match.group(1),
+                    "detail": (
+                        f"this control's own action ({action_name}) toggles '{toggle_match.group(1)}', but this scan could not confirm whether the state update actually happens — the update path goes through more than one level of helper calls, past what this check follows; verify manually that VoiceOver's announced state changes when the control is tapped"
+                        if inconclusive else
+                        f"this control's own action ({action_name}) toggles '{toggle_match.group(1)}', but never updates accessibilityValue / .selected / .notEnabled itself — {class_name} sets its accessibility state elsewhere (typically init) and never refreshes it on interaction, so VoiceOver keeps announcing the original state no matter how many times the control is tapped"
+                    ),
+                })
+    return findings
+
+
+def check_possible_inverted_value(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            m = VALUE_TERNARY_RE.search(line)
+            if not m:
+                continue
+            ident, true_str, false_str = m.group(1), m.group(2), m.group(3)
+            if NEGATION_RE.search(ident):
+                continue  # the boolean's own name already encodes negation — too ambiguous to guess
+            # Only the TRUE branch reading negative is suspicious: a well-named boolean
+            # being true corresponds to a positive outcome essentially always, so a
+            # NEGATIVE string on the false branch (`agreedToTerms ? "Checked" : "Not
+            # checked"`) is the normal, correct shape — checked here first with
+            # `continue` was the original bug: it flagged that normal shape too, since
+            # it only tested for asymmetry in EITHER direction rather than specifically
+            # this one.
+            true_neg = bool(NEGATION_RE.search(true_str))
+            false_neg = bool(NEGATION_RE.search(false_str))
+            if not (true_neg and not false_neg):
+                continue
+
+            reported_index = nearest_following_src_line(lines, i)
+            if reported_index is None:
+                continue  # no confirmed anchor — do not guess at an unverified line
+            findings.append({
+                "check": "POSSIBLE_INVERTED_VALUE",
+                "severity": "WARN",
+                "file": path,
+                "line": reported_index + 1,
+                "element": ident,
+                "detail": f"accessibilityValue reads \"{true_str}\" when {ident} is true and \"{false_str}\" when false — verify the branches are not swapped (heuristic: manual confirmation needed)",
+            })
+    return findings
+
+
+UIKIT_VALUE_TERNARY_RE = re.compile(r'\baccessibilityValue\s*=\s*(\w+)\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"')
+
+
+def check_uikit_possible_inverted_value(files):
+    """
+    UIKIT_POSSIBLE_INVERTED_VALUE — the UIKit counterpart to POSSIBLE_INVERTED_VALUE, same
+    wording heuristic (a TRUE branch that reads negative while the FALSE branch does not is
+    consistent with the two branches being swapped, e.g. `isChecked ? "Not checked" :
+    "Checked"`), applied to a plain `accessibilityValue = ident ? "..." : "..."` assignment
+    instead of a SwiftUI `.accessibilityValue(...)` modifier call.
+
+    UIKit's imperative style commonly repeats the identical assignment in two places — once
+    in init() for the starting appearance, once in the action method that updates it — which
+    is a DIFFERENT control shape from UIKIT_STATE_NOT_UPDATED_ON_INTERACTION's territory (that
+    check fires when the action method DOESN'T repeat it; this one fires on the wording of
+    whatever assignment IS there, however many times it appears). Scans the whole class body
+    and reports at most once per class — the first matching assignment found — since a second,
+    later occurrence of the exact same ternary is the same bug already reported, not a second
+    one.
+
+    Same confidence caveat as the SwiftUI version: a heuristic guess about wording. It is
+    routed to BB60045 ("Incorrect State value provided") alongside the flat-literal check,
+    since "a value is present but wrong" is one bucket regardless of how the wrongness was
+    established — but the wording guess is what it is, so expect the occasional
+    correct-but-oddly-worded control to land here.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = UIKIT_CONTROL_CLASS_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            class_name = m.group(1)
+            body = class_body_lines(lines, i)
+
+            found = None
+            for idx, w_line in body:
+                if w_line.strip().startswith("//"):
+                    continue
+                m2 = UIKIT_VALUE_TERNARY_RE.search(w_line)
+                if not m2:
+                    continue
+                ident, true_str, false_str = m2.group(1), m2.group(2), m2.group(3)
+                if NEGATION_RE.search(ident):
+                    continue  # the boolean's own name already encodes negation — too ambiguous to guess
+                true_neg = bool(NEGATION_RE.search(true_str))
+                false_neg = bool(NEGATION_RE.search(false_str))
+                if not (true_neg and not false_neg):
+                    continue
+                found = (ident, true_str, false_str)
+                break
+            if found is None:
+                continue
+            ident, true_str, false_str = found
+
+            for report_index in instantiation_src_lines(lines, class_name):
+                findings.append({
+                    "check": "UIKIT_POSSIBLE_INVERTED_VALUE",
+                    "severity": "WARN",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": ident,
+                    "detail": f"accessibilityValue reads \"{true_str}\" when {ident} is true and \"{false_str}\" when false — verify the branches are not swapped (heuristic: manual confirmation needed)",
+                })
+    return findings
+
+
+NATIVE_SWITCH_DECL_RE = re.compile(r'\b(?:private\s+)?(?:let|var)\s+(\w+)\s*=\s*UISwitch\s*\(')
+
+
+def check_uikit_native_switch_state(files):
+    """
+    File-level counterpart to UIKIT_STATE_WITHOUT_VALUE/UIKIT_STATE_NOT_UPDATED_ON_
+    INTERACTION/UIKIT_POSSIBLE_INVERTED_VALUE, for a native UISwitch used directly as a
+    view-controller property instead of wrapped in a custom UIControl subclass — there is
+    no class body for those checks to scan here, since the wiring and any manual override
+    live in the view controller's own methods (`buildLayout()`, an `@objc` action).
+
+    UISwitch already reports its own on/off state to VoiceOver automatically, so this
+    check has nothing to say about a switch nobody has touched — it only fires once a
+    developer has manually assigned `switchProperty.accessibilityValue = ...` somewhere,
+    which REPLACES that automatic value, and only when the override itself is then
+    provably wrong: never touched again by the switch's own valueChanged action (Fail,
+    "doesn't update" — BB60053), or updated every time but with inverted wording (Warn,
+    "possibly wrong" — folds into BB60045 same as UIKIT_POSSIBLE_INVERTED_VALUE).
+
+    Deliberately scoped to UISwitch only, not UISlider/UIStepper/UISegmentedControl/
+    UIPageControl/UIProgressView/UIActivityIndicatorView: those controls' state is not a
+    boolean toggle, so they are not this ruleset's shape at all (see the module doc
+    comment on why the toggle-shaped state rules don't extend to them).
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            m = NATIVE_SWITCH_DECL_RE.search(line)
+            if not m:
+                continue
+            prop = m.group(1)
+
+            value_re = re.compile(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=\s*(.+?)\s*$')
+            add_target_re = re.compile(r'\b' + re.escape(prop) + r'\.addTarget\s*\(\s*self\s*,\s*action:\s*#selector\((\w+)')
+
+            value_assignments = []
+            action_name = None
+            for j, line2 in enumerate(lines):
+                if line2.strip().startswith("//"):
+                    continue
+                m2 = value_re.search(line2)
+                if m2:
+                    value_assignments.append(m2.group(1).strip())
+                m3 = add_target_re.search(line2)
+                if m3:
+                    action_name = m3.group(1)
+
+            if not value_assignments or action_name is None:
+                continue  # no manual override, or no traceable wiring — nothing to say
+
+            action_body = None
+            for idx, line2 in enumerate(lines):
+                if re.search(r'func\s+' + re.escape(action_name) + r'\s*\(', line2):
+                    action_body = "\n".join(w[1] for w in class_body_lines(lines, idx))
+                    break
+            if action_body is None:
+                continue
+
+            reported_index = nearest_following_src_line(lines, i)
+            if reported_index is None:
+                continue  # no confirmed anchor — do not guess at an unverified line
+
+            action_updates_it = bool(re.search(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=', action_body))
+            if not action_updates_it:
+                findings.append({
+                    "check": "UIKIT_NATIVE_STATE_NOT_UPDATED_ON_INTERACTION",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": reported_index + 1,
+                    "element": prop,
+                    "detail": f"{prop}.accessibilityValue is set, but its own valueChanged action ({action_name}) never updates it again — VoiceOver keeps announcing the value it had when this line first ran, no matter how many times the switch is flipped",
+                })
+                continue
+
+            for rhs in value_assignments:
+                m4 = (re.match(r'\w+\.isOn\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"', rhs)
+                      or re.match(r'\w+\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"', rhs))
+                if not m4:
+                    continue
+                true_str, false_str = m4.group(1), m4.group(2)
+                if NEGATION_RE.search(true_str) and not NEGATION_RE.search(false_str):
+                    findings.append({
+                        "check": "UIKIT_NATIVE_POSSIBLE_INVERTED_VALUE",
+                        "severity": "WARN",
+                        "file": path,
+                        "line": reported_index + 1,
+                        "element": prop,
+                        "detail": f"{prop}.accessibilityValue reads \"{true_str}\" when on and \"{false_str}\" when off — verify the branches are not swapped (heuristic: manual confirmation needed)",
+                    })
+                break
+    return findings
+
+
+SIBLING_LOOP_RE = re.compile(r'^\s*for\s*\(\s*(\w+)\s*,\s*\w+\s*\)\s+in\s+(\w+)\.enumerated\(\)\s*\{')
+SELECTOR_WIRING_RE = re.compile(r'action:\s*#selector\((\w+)')
+CLOSURE_CALL_RE = re.compile(r'self\??\.?\s*\??\.(\w+)\s*\(')
+SELECTION_MUTATION_RE = re.compile(r'\b(selected\w*)\s*(?:=\s*(?!=)|\.(?:insert|remove|removeAll|formUnion|toggle)\s*\()')
+TRAITS_ASSIGN_RE = re.compile(r'\b\w+\.accessibilityTraits\s*=\s*(.+?)\s*(?://.*)?$')
+HIDDEN_FROM_TREE_RE = re.compile(r'\b(\w+)\.isAccessibilityElement\s*=\s*false')
+
+
+def method_body_text(lines, name):
+    """Body text of `func name(...)` anywhere in the file, or None."""
+    for idx, line in enumerate(lines):
+        if re.search(r'func\s+' + re.escape(name) + r'\s*\(', line):
+            return "\n".join(w[1] for w in class_body_lines(lines, idx) if not w[1].strip().startswith("//")), idx
+    return None, None
+
+
+def trait_updates_in(lines, body_text, body_idx, prop):
+    """
+    (has_tracking_ternary, flat_values) for every `x.accessibilityTraits = ...` assignment in
+    `body_text`: whether any of them is a ternary whose condition tracks `prop` — directly or
+    through one local `let` alias, which is how correct UIKit code reads
+    (`let isSelected = index == selectedShippingOption` / `row.accessibilityTraits = isSelected
+    ? [.button, .selected] : .button`) — plus the raw text of any unconditional ones.
+    """
+    has_tracking_ternary = False
+    flat_values = []
+    for offset, line in enumerate(body_text.splitlines()):
+        m = TRAITS_ASSIGN_RE.search(line)
+        if not m:
+            continue
+        value = m.group(1).strip()
+        if "?" not in value:
+            flat_values.append(value)
+            continue
+        condition = value.split("?", 1)[0].strip()
+        anchor = (body_idx or 0) + offset
+        linked = {prop} | resolve_local_aliases(lines, anchor, prop)
+        if any(references_identifier(condition, name) for name in linked):
+            has_tracking_ternary = True
+    return has_tracking_ternary, flat_values
+
+
+def check_uikit_selection_state(files):
+    """
+    UIKIT_SELECTION_STATE_* — the UIKit counterpart to SELECTION_STATE_*, for a group of
+    sibling rows/buttons built in a `for (index, item) in items.enumerated()` loop inside a
+    view controller. None of the existing UIKit state checks can see these: they all anchor
+    on `UIKIT_CONTROL_CLASS_RE` (a standalone `class X: UIControl`), and a loop-built row has
+    no class of its own — its construction, its `#selector` wiring, and whatever refreshes
+    its traits are three separate places in the enclosing view controller.
+
+    The loop itself is the anchor, since it is what makes these siblings a group and what
+    carries the `.srcLine()` tag they all share. From there:
+      - the loop's wiring (`action: #selector(name)`, or an `addAction` closure calling a
+        method) leads to the handler, and the handler's own `selectedX = ...` /
+        `selectedX.insert(...)` names the property that records the selection;
+      - trait updates are then looked for in the loop body, the handler, and one level of
+        helper call from the handler (`shippingRowTapped` -> `refreshShippingRows`) — the
+        same single-hop budget check_uikit_state_not_updated_on_interaction already spends.
+
+    Outcomes mirror the SwiftUI selection check exactly: a ternary tracking the selection
+    property (directly or via one local alias) is correct; an unconditional `.selected` on
+    every sibling is INCORRECT; no `.selected` anywhere — including a row deliberately
+    removed from the tree with `isAccessibilityElement = false` — is WITHOUT_VALUE; and a
+    ternary this scan cannot resolve is UNCONFIRMED rather than a guessed Fail.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = SIBLING_LOOP_RE.match(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            loop = class_body_lines(lines, i, max_lines=40)
+            loop_text = "\n".join(w[1] for w in loop if not w[1].strip().startswith("//"))
+
+            report_index = None
+            for idx, w_line in loop:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    report_index = idx
+                    break
+            if report_index is None:
+                continue  # not an element-building loop (a refresh loop, say) — nothing to tag
+
+            handler = None
+            m2 = SELECTOR_WIRING_RE.search(loop_text)
+            if m2:
+                handler = m2.group(1)
+            else:
+                for m3 in CLOSURE_CALL_RE.finditer(loop_text):
+                    candidate, _ = method_body_text(lines, m3.group(1))
+                    if candidate and SELECTION_MUTATION_RE.search(candidate):
+                        handler = m3.group(1)
+                        break
+            if handler is None:
+                continue
+
+            handler_text, handler_idx = method_body_text(lines, handler)
+            if handler_text is None:
+                continue
+            m4 = SELECTION_MUTATION_RE.search(handler_text)
+            if not m4:
+                continue  # this loop's handler records no selection — not this check's shape
+            prop = m4.group(1)
+
+            tracking, flats = trait_updates_in(lines, loop_text, i, prop)
+            t2, f2 = trait_updates_in(lines, handler_text, handler_idx, prop)
+            tracking, flats = tracking or t2, flats + f2
+            for m5 in set(CLOSURE_CALL_RE.findall(handler_text)) | set(re.findall(r'\b(\w+)\(\)', handler_text)):
+                if m5 == handler:
+                    continue
+                helper_text, helper_idx = method_body_text(lines, m5)
+                if helper_text is None:
+                    continue
+                t3, f3 = trait_updates_in(lines, helper_text, helper_idx, prop)
+                tracking, flats = tracking or t3, flats + f3
+            if tracking:
+                continue  # exactly one sibling carries .selected, and it follows the selection
+
+            hidden = HIDDEN_FROM_TREE_RE.search(loop_text)
+            selected_flats = [v for v in flats if ".selected" in v]
+            if selected_flats:
+                check, severity = "UIKIT_SELECTION_STATE_INCORRECT", "FAIL"
+                detail = (
+                    f"accessibilityTraits = {selected_flats[0]} is applied unconditionally to every sibling this "
+                    f"loop builds, while tapping one records a single current selection in '{prop}' — the whole "
+                    f"group is announced as selected at once, which is not a state it can ever actually be in"
+                )
+            elif hidden:
+                check, severity = "UIKIT_SELECTION_STATE_WITHOUT_VALUE", "FAIL"
+                detail = (
+                    f"these rows record the current selection in '{prop}', but each one is built with "
+                    f"isAccessibilityElement = false — the row never becomes an element at all, so its selected "
+                    f"state has nowhere to live and splinters into an unlabeled checkmark image"
+                )
+            elif flats:
+                check, severity = "UIKIT_SELECTION_STATE_WITHOUT_VALUE", "FAIL"
+                detail = (
+                    f"accessibilityTraits = {flats[0]} is unconditional and carries no .selected, while tapping "
+                    f"one of these siblings records the current selection in '{prop}' — every option is announced "
+                    f"identically, so which one is chosen is unknowable"
+                )
+            else:
+                check, severity = "UIKIT_SELECTION_STATE_WITHOUT_VALUE", "FAIL"
+                detail = (
+                    f"tapping one of these siblings records the current selection in '{prop}', but neither the "
+                    f"loop that builds them, nor the handler, nor any helper it calls ever sets .selected on one"
+                )
+
+            findings.append({
+                "check": check,
+                "severity": severity,
+                "file": path,
+                "line": report_index + 1,
+                "element": prop,
+                "detail": detail,
+            })
+    return findings
+
+
+# Anchored at class-member indentation (at most 4 spaces in this codebase's style) so a
+# loop-local `let button = UIButton(...)` built inside a selection group — whose state is
+# the selection check's business, not a standalone toggle's — is never mistaken for a
+# view-controller property. Without the indentation bound, one shared local name ("button")
+# collects every trait assignment in the whole file, including the Pass tier's correct
+# conditional one, and reports it as a defect.
+UIBUTTON_DECL_RE = re.compile(r'^ {0,4}(?:private\s+)?(?:let|var)\s+(\w+)\s*=\s*UIButton\s*\(')
+
+
+def strip_line_comment(line):
+    """
+    Line text with any trailing `// ...` comment removed (a `://` scheme is left alone).
+    Necessary wherever a check searches for a token like `.selected`: this codebase
+    annotates its own intentional defects in trailing comments ("Bug: .selected never
+    added"), and a search over raw lines reads that prose as code.
+    """
+    for m in re.finditer(r'//', line):
+        if m.start() == 0 or line[m.start() - 1] != ':':
+            return line[:m.start()]
+    return line
+
+
+def check_uikit_disabled_state_incorrect(files):
+    """
+    UIKIT_DISABLED_STATE_INCORRECT — a UIButton carrying a hand-written `.notEnabled` trait
+    while `isEnabled` is never actually set to false. UIKit derives `.notEnabled` from the
+    real `isEnabled` property for free, so writing the trait by hand can only ever
+    contradict it: the button is focusable, activatable and does real work, but VoiceOver
+    announces it as dimmed, so a user skips a control that actually works.
+
+    The reverse (a genuinely disabled `isEnabled = false` with no manual trait) is the
+    correct pattern and must not fire. This deliberately says nothing about a button that
+    is merely dimmed with `alpha` and never disabled: an alpha value carries no intent this
+    scan can read — plenty of controls are translucent for unrelated visual reasons — so
+    that shape is left to a human, the same way DISABLED_STATE_WITHOUT_VALUE's SwiftUI
+    counterpart declines to guess from an empty action body alone.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = UIBUTTON_DECL_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            prop = m.group(1)
+            trait_line = None
+            for j, line2 in enumerate(lines):
+                if line2.strip().startswith("//"):
+                    continue
+                if re.search(r'\b' + re.escape(prop) + r'\.accessibilityTraits\b', line2) and ".notEnabled" in line2:
+                    trait_line = line2.strip()
+                    break
+            if trait_line is None:
+                continue
+            if re.search(r'\b' + re.escape(prop) + r'\.isEnabled\s*=\s*false', text):
+                continue  # genuinely disabled — the trait agrees with reality
+
+            report_index = nearest_following_src_line(lines, i, max_lines=3)
+            if report_index is None:
+                continue
+
+            findings.append({
+                "check": "UIKIT_DISABLED_STATE_INCORRECT",
+                "severity": "FAIL",
+                "file": path,
+                "line": report_index + 1,
+                "element": prop,
+                "detail": (
+                    f"{prop} is announced as dimmed by a hand-written trait ({trait_line}) even though its "
+                    f"isEnabled is never set to false — the button is fully enabled and functional, so VoiceOver "
+                    f"users are told to skip a control that works"
+                ),
+            })
+    return findings
+
+
+ADJUSTABLE_TRAIT_RE = re.compile(r'\b(\w+)\.accessibilityTraits\s*(?:=\s*\.adjustable|\.insert\s*\(\s*\.adjustable)')
+
+
+def check_uikit_adjustable_state(files):
+    """
+    UIKIT_ADJUSTABLE_STATE_* — a control that declares `.adjustable` (VoiceOver then offers
+    swipe up/down to change it) without a value that follows what those swipes do. The trait
+    is a promise about a RANGE of values, so it is only meaningful alongside an
+    accessibilityValue that changes:
+      - no accessibilityValue assigned anywhere → WITHOUT_VALUE, Fail. The swipe gesture is
+        offered and the current position is never announced.
+      - only flat string literals assigned → INCORRECT, Fail. `"5 out of 5 stars"` written
+        once cannot track a rating that moves, and reads as wrong from the first focus.
+      - an interpolated value (`"\\(view.rating) out of \\(view.maximumRating) stars"`) →
+        correct: it is re-derived from the live properties every time it is assigned.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        seen = set()
+        for i, line in enumerate(lines):
+            m = ADJUSTABLE_TRAIT_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            prop = m.group(1)
+            if prop in seen:
+                continue
+            seen.add(prop)
+
+            assignments = [
+                m2.group(1).strip()
+                for m2 in (re.search(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=\s*(.+?)\s*$', l)
+                           for l in lines if not l.strip().startswith("//"))
+                if m2
+            ]
+            if any("\\(" in a for a in assignments):
+                continue  # re-derived from live properties on every assignment
+
+            decl_index = None
+            for j, line2 in enumerate(lines):
+                if re.search(r'\b(?:let|var)\s+' + re.escape(prop) + r'\s*=', line2):
+                    decl_index = j
+                    break
+            report_index = nearest_following_src_line(lines, decl_index, max_lines=3) if decl_index is not None else None
+            if report_index is None:
+                continue
+
+            if not assignments:
+                check, detail = (
+                    "UIKIT_ADJUSTABLE_STATE_WITHOUT_VALUE",
+                    f"{prop} is marked .adjustable, so VoiceOver offers swipe up/down to change it, but no "
+                    f"accessibilityValue is ever assigned — the gesture is advertised and the current value is "
+                    f"never announced",
+                )
+            else:
+                check, detail = (
+                    "UIKIT_ADJUSTABLE_STATE_INCORRECT",
+                    f"{prop} is marked .adjustable but its accessibilityValue is only ever the fixed string "
+                    f"{assignments[0]} — it cannot track a value the user is invited to adjust, so it is wrong "
+                    f"from the first focus rather than merely absent",
+                )
+
+            findings.append({
+                "check": check,
+                "severity": "FAIL",
+                "file": path,
+                "line": report_index + 1,
+                "element": prop,
+                "detail": detail,
+            })
+    return findings
+
+
+NATIVE_STATEFUL_DECL_RE = re.compile(
+    r'\b(?:private\s+)?(?:let|var)\s+(\w+)\s*=\s*(UISlider|UIStepper|UISegmentedControl|UIPageControl|UIProgressView|UIActivityIndicatorView)\s*\('
+)
+
+
+def check_uikit_native_control_state(files):
+    """
+    UIKIT_NATIVE_RANGE_STATE_* / UIKIT_NATIVE_ACTIVITY_STATE_* — the non-boolean native
+    controls check_uikit_native_switch_state deliberately left alone, on the same principle
+    it applies to UISwitch: these controls announce their own state correctly for free, so
+    there is nothing to say about one nobody has touched. What IS reportable is a manual
+    `accessibilityValue` override, which REPLACES that live value with a string that then
+    has to be maintained by hand — and in every case here, is not:
+
+      - `isAccessibilityElement = false` on a stateful control → WITHOUT_VALUE, Fail. The
+        element carrying the value is gone from the tree, so there is nothing to announce
+        and no way to adjust it.
+      - a manual value that no handler refreshes — either because the control's own
+        `.valueChanged` action never touches it, or because no action is wired at all →
+        NOT_UPDATED_ON_INTERACTION, Fail. Dragging the slider to 90% still announces the
+        50% captured when that line first ran.
+      - no manual value at all → correct, and reported as nothing.
+
+    UIActivityIndicatorView is the one exception to that last rule: a spinner is purely
+    visual and carries no automatic state whatsoever, so having no value is itself the
+    defect (WITHOUT_VALUE) rather than the correct default. Its "interaction" is also
+    indirect — a separate button starts and stops it — so its handler is found by looking
+    for the closure that references the indicator, not one wired to the indicator itself.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = NATIVE_STATEFUL_DECL_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            prop, kind = m.group(1), m.group(2)
+            is_activity = kind == "UIActivityIndicatorView"
+            family = "ACTIVITY" if is_activity else "RANGE"
+
+            report_index = nearest_following_src_line(lines, i, max_lines=3)
+            if report_index is None:
+                continue
+
+            code = "\n".join(l for l in lines if not l.strip().startswith("//"))
+            hidden = re.search(r'\b' + re.escape(prop) + r'\.isAccessibilityElement\s*=\s*false', code)
+            assigns_value = re.search(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=', code)
+
+            if hidden:
+                findings.append({
+                    "check": f"UIKIT_NATIVE_{family}_STATE_WITHOUT_VALUE",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": prop,
+                    "detail": (
+                        f"{prop} is a {kind}, whose current value VoiceOver would announce and let the user adjust "
+                        f"for free, but isAccessibilityElement = false removes it from the tree entirely — the "
+                        f"state has no element to live on and the control cannot be reached at all"
+                    ),
+                })
+                continue
+
+            if not assigns_value:
+                if not is_activity:
+                    continue  # relies on the live native value — correct, nothing to report
+                findings.append({
+                    "check": "UIKIT_NATIVE_ACTIVITY_STATE_WITHOUT_VALUE",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": prop,
+                    "detail": (
+                        f"{prop} is a UIActivityIndicatorView — a purely visual busy state with no automatic "
+                        f"accessibility value of its own — and nothing here gives it one, so a VoiceOver user "
+                        f"hears nothing start and nothing finish"
+                    ),
+                })
+                continue
+
+            handler_bodies = []
+            for j, line2 in enumerate(lines):
+                if line2.strip().startswith("//"):
+                    continue
+                m2 = re.search(r'\b' + re.escape(prop) + r'\.addTarget\s*\(\s*self\s*,\s*action:\s*#selector\((\w+)', line2)
+                if m2:
+                    body, _ = method_body_text(lines, m2.group(1))
+                    if body:
+                        handler_bodies.append(body)
+                if re.search(r'\baddAction\s*\(\s*UIAction\s*\{', line2):
+                    closure = "\n".join(w[1] for w in class_body_lines(lines, j, max_lines=30)
+                                        if not w[1].strip().startswith("//"))
+                    if re.search(r'\b' + re.escape(prop) + r'\b', closure):
+                        handler_bodies.append(closure)
+                        for name in set(re.findall(r'\.(\w+)\s*\(', closure)):
+                            helper, _ = method_body_text(lines, name)
+                            if helper:
+                                handler_bodies.append(helper)
+
+            if any(re.search(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=', b) for b in handler_bodies):
+                continue  # an interaction path does refresh it
+
+            findings.append({
+                "check": f"UIKIT_NATIVE_{family}_STATE_NOT_UPDATED_ON_INTERACTION",
+                "severity": "FAIL",
+                "file": path,
+                "line": report_index + 1,
+                "element": prop,
+                "detail": (
+                    f"{prop}.accessibilityValue is assigned by hand, which replaces the live value this {kind} "
+                    f"would otherwise announce, and "
+                    + ("no interaction path ever assigns it again"
+                       if handler_bodies else "no action is wired to this control at all")
+                    + " — VoiceOver keeps announcing the value captured when that line first ran, however far the "
+                      "real state moves"
+                ),
+            })
+    return findings
+
+
+def check_uikit_native_toggle_button_state(files):
+    """
+    UIKIT_NATIVE_TOGGLE_STATE_* — a UIButton used as an on/off toggle. UIKit gives `.selected`
+    for free from the REAL `isSelected` property, so the only correct way to build one is to
+    flip that property; the two ways to get it wrong are both here:
+
+      - the action flips a private shadow Bool (and swaps an image) while `isSelected` is
+        never touched → WITHOUT_VALUE, Fail. The star visibly fills and VoiceOver announces
+        exactly the same thing in both states.
+      - the action toggles nothing at all, while `.selected` is written into
+        accessibilityTraits by hand → INCORRECT, Fail. The trait is permanently on, so an
+        empty star is announced as selected forever.
+
+    A button whose action toggles its own `isSelected` is the correct pattern and reports
+    nothing. Buttons that are not toggles at all (no `.toggle()` anywhere in their action,
+    no hand-written `.selected`) are outside this check's shape and also report nothing.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = UIBUTTON_DECL_RE.search(line)
+            if not m or line.strip().startswith("//"):
+                continue
+            prop = m.group(1)
+
+            closure = None
+            for j, line2 in enumerate(lines):
+                if line2.strip().startswith("//"):
+                    continue
+                if re.search(r'\b' + re.escape(prop) + r'\.addAction\s*\(\s*UIAction\s*\{', line2):
+                    closure = "\n".join(w[1] for w in class_body_lines(lines, j, max_lines=30)
+                                        if not w[1].strip().startswith("//"))
+                    break
+            if closure is None:
+                continue
+
+            code = "\n".join(strip_line_comment(l) for l in lines if not l.strip().startswith("//"))
+            if re.search(r'\b' + re.escape(prop) + r'\.isSelected\b', closure):
+                continue  # flips the real property — .selected comes for free
+
+            report_index = nearest_following_src_line(lines, i, max_lines=3)
+            if report_index is None:
+                continue
+
+            shadow = IDENT_TOGGLE_RE.search(closure)
+            manual_selected = re.search(
+                r'\b' + re.escape(prop) + r'\.accessibilityTraits\s*=\s*([^?\n]*\.selected[^?\n]*?)\s*$',
+                code, re.MULTILINE,
+            )
+            if shadow:
+                if re.search(r'\b' + re.escape(prop) + r'\.(?:isSelected|accessibilityTraits)\b', code):
+                    continue  # state reaches the button some other way — not confidently missing
+                findings.append({
+                    "check": "UIKIT_NATIVE_TOGGLE_STATE_WITHOUT_VALUE",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": prop,
+                    "detail": (
+                        f"{prop} is toggled by flipping '{shadow.group(1)}' and swapping its image, but its own "
+                        f"isSelected is never set — UIKit derives the .selected trait from that property, so "
+                        f"VoiceOver announces this button identically whether it is on or off"
+                    ),
+                })
+            elif manual_selected:
+                findings.append({
+                    "check": "UIKIT_NATIVE_TOGGLE_STATE_INCORRECT",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": report_index + 1,
+                    "element": prop,
+                    "detail": (
+                        f"{prop}.accessibilityTraits is given .selected by hand ({manual_selected.group(1)}) while "
+                        f"its action toggles nothing at all — the trait is permanently on, so this button is "
+                        f"announced as selected in a state it is never actually in"
+                    ),
+                })
+    return findings
+
+
+SWIFTUI_STATE_WIRING = (
+    (ACCESSIBILITY_VALUE_CALL_RE.pattern, "an accessibilityValue"),
+    (r'\.isSelected', "the .isSelected trait"),
+    (r'\.notEnabled', "the .notEnabled trait"),
+    (r'\.disabled\s*\(', "a .disabled(…) modifier"),
+    (r'\.isAdjustable', "the .isAdjustable trait"),
+)
+
+
+def describe_wiring(chain_text, table):
+    """Human-readable list of the state-communicating calls present in `chain_text`."""
+    found = [label for pattern, label in table if re.search(pattern, chain_text)]
+    if not found:
+        return None
+    if len(found) == 1:
+        return found[0]
+    return ", ".join(found[:-1]) + " and " + found[-1]
+
+
+def check_state_update_verify(files):
+    """
+    STATE_UPDATE_VERIFY — the positive counterpart to every check above: a control whose
+    state IS wired, with no defect any of them can prove. Source analysis has now said
+    everything it can about it, and what remains is the one thing only a person can do —
+    use the control and confirm VoiceOver's announcement actually changes.
+
+    This is the same manual-confirmation tier TAP_ROLE_PRESENT already occupies for roles
+    ("carries a discrete role and a real action — confirm the chosen role fits"), applied to
+    state. It matters most where the source looks perfect: a value ternary reading the right
+    property still cannot show that the property is bound to the control the user touches, an
+    `.isSelected` on a re-rendered row cannot show the row is the one that re-renders, and a
+    native control's automatic value cannot show anything is driving the real property at all.
+
+    Deliberately reported for EVERY correctly-wired control rather than a sample: a Validate
+    row that appears only sometimes is worse than useless in a report, because its absence
+    then means either "correct" or "not looked at" and there is no way to tell which.
+
+    Findings here are suppressed for any element that already carries a state DEFECT — see
+    `resolve_state_verify_findings`, which drops them rather than letting a control report
+    both "this is broken" and "confirm this works".
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        seen = set()
+
+        def add(report_index, element, wiring):
+            if report_index is None or report_index in seen:
+                return
+            seen.add(report_index)
+            findings.append({
+                "check": "STATE_UPDATE_VERIFY",
+                "severity": "VALIDATE",
+                "file": path,
+                "line": report_index + 1,
+                "element": element,
+                "detail": (
+                    f"this control communicates its state through {wiring}, and no source-level "
+                    f"defect was found in it — interact with it and confirm VoiceOver's announced "
+                    f"state actually changes, which is the one thing reading the source cannot show"
+                ),
+            })
+
+        def src_line_in(window):
+            for idx, w_line in window:
+                if SRC_LINE_CALL_RE.search(w_line):
+                    return idx
+            return None
+
+        # Boolean toggles, including the `Button { ident.toggle() }` form.
+        for ident, window in toggle_tap_anchors(lines):
+            chain = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            wiring = describe_wiring(chain, SWIFTUI_STATE_WIRING)
+            if wiring:
+                add(src_line_in(window), ident, wiring)
+
+        # Selection groups — the state rides on .isSelected rather than a value.
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            m = ASSIGN_TAP_RE.search(line)
+            if not m or LITERAL_RHS_RE.match(m.group(2).strip()) or not within_foreach(lines, i):
+                continue
+            window = modifier_chain_window(lines, i)
+            chain = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+            if ".isSelected" in chain:
+                add(src_line_in(window), m.group(1), "the .isSelected trait")
+
+        # Buttons whose availability or busy state is wired, and self-validating text fields.
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            if BUTTON_CONSTRUCT_RE.match(line):
+                _, window = button_construct(lines, i)
+                if not window:
+                    continue
+                chain = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+                wiring = describe_wiring(chain, SWIFTUI_STATE_WIRING)
+                if wiring:
+                    add(src_line_in(window), nearby_label(lines, i), wiring)
+            elif TEXTFIELD_RE.search(line):
+                window = modifier_chain_window(lines, i)
+                chain = "\n".join(w[1] for w in window if not w[1].strip().startswith("//"))
+                if not ON_CHANGE_RE.search(chain):
+                    continue
+                wiring = describe_wiring(chain, SWIFTUI_STATE_WIRING)
+                if wiring:
+                    add(src_line_in(window), nearby_label(lines, i), wiring)
+    return findings
+
+
+UIKIT_STATE_WIRING = (
+    (r'\baccessibilityValue\s*=', "an accessibilityValue"),
+    (r'\.selected\b', "the .selected trait"),
+    (r'\.notEnabled\b', "the .notEnabled trait"),
+    (r'\.adjustable\b', "the .adjustable trait"),
+    (r'\bisSelected\b', "the real isSelected property"),
+    (r'\bisEnabled\s*=\s*false', "the real isEnabled property"),
+)
+
+
+def check_uikit_state_update_verify(files):
+    """
+    UIKIT_STATE_UPDATE_VERIFY — the UIKit half of STATE_UPDATE_VERIFY, over the same four
+    populations the UIKit defect checks scan: a custom UIControl subclass with a wired action,
+    a native control used directly, a UIButton driven by its real isSelected/isEnabled, and a
+    loop-built group of sibling rows.
+
+    A native control with no hand-written accessibility state at all is included on purpose,
+    and is the most valuable row here rather than the least: it is correct BECAUSE nothing
+    overrides UIKit's own live value, but nothing in the source shows that the real property
+    (`isOn`, `value`, `selectedSegmentIndex`, …) is actually being driven by anything.
+    """
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        code = "\n".join(strip_line_comment(l) for l in lines if not l.strip().startswith("//"))
+        seen = set()
+
+        def add(report_index, element, wiring, group=None):
+            if report_index is None or report_index in seen:
+                return
+            seen.add(report_index)
+            findings.append({
+                "check": "UIKIT_STATE_UPDATE_VERIFY",
+                "severity": "VALIDATE",
+                "file": path,
+                "line": report_index + 1,
+                "element": element,
+                # Sibling instances of one shared class. A defect on ANY of them condemns the
+                # class, so none of them may be reported as looking fine — see
+                # resolve_state_verify_findings. Stripped before serialization.
+                "_group": [i + 1 for i in (group or [report_index])],
+                "detail": (
+                    f"this control communicates its state through {wiring}, and no source-level "
+                    f"defect was found in it — interact with it and confirm VoiceOver's announced "
+                    f"state actually changes, which is the one thing reading the source cannot show"
+                ),
+            })
+
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+
+            # A custom UIControl subclass with a wired action and state code in its body.
+            m = UIKIT_CONTROL_CLASS_RE.search(line)
+            if m:
+                body = class_body_lines(lines, i)
+                body_text = "\n".join(strip_line_comment(w[1]) for w in body
+                                      if not w[1].strip().startswith("//"))
+                if UIKIT_ADD_TARGET_RE.search(body_text):
+                    wiring = describe_wiring(body_text, UIKIT_STATE_WIRING)
+                    if wiring:
+                        instances = instantiation_src_lines(lines, m.group(1))
+                        for idx in instances:
+                            add(idx, m.group(1), wiring, group=instances)
+                continue
+
+            # A native control used directly — its state is automatic unless overridden.
+            m = NATIVE_STATEFUL_DECL_RE.search(line) or NATIVE_SWITCH_DECL_RE.search(line)
+            if m:
+                prop = m.group(1)
+                if re.search(r'\b' + re.escape(prop) + r'\.isAccessibilityElement\s*=\s*false', code):
+                    continue  # not in the tree at all — the defect checks own this
+                overridden = re.search(r'\b' + re.escape(prop) + r'\.accessibilityValue\s*=', code)
+                add(
+                    nearest_following_src_line(lines, i, max_lines=3),
+                    prop,
+                    "a hand-written accessibilityValue" if overridden
+                    else "UIKit's own automatic value for this control type",
+                )
+                continue
+
+            # A control that declares `.adjustable` — a custom rating/slider whose value the
+            # user is invited to change with a swipe.
+            m = ADJUSTABLE_TRAIT_RE.search(line)
+            if m:
+                prop = m.group(1)
+                decl_index = next(
+                    (j for j, l in enumerate(lines)
+                     if re.search(r'\b(?:let|var)\s+' + re.escape(prop) + r'\s*=', l)),
+                    None,
+                )
+                if decl_index is not None:
+                    add(nearest_following_src_line(lines, decl_index, max_lines=3),
+                        prop, "the .adjustable trait and an accessibilityValue")
+                continue
+
+            # A UIButton driven by the real isSelected / isEnabled property.
+            m = UIBUTTON_DECL_RE.search(line)
+            if m:
+                prop = m.group(1)
+                own_state = "\n".join(l for l in code.splitlines()
+                                      if re.search(r'\b' + re.escape(prop) + r'\b', l))
+                wiring = describe_wiring(own_state, UIKIT_STATE_WIRING)
+                if wiring:
+                    add(nearest_following_src_line(lines, i, max_lines=3), prop, wiring)
+                continue
+
+            # A loop-built group of sibling rows whose handler records a selection.
+            m = SIBLING_LOOP_RE.match(line)
+            if m:
+                loop = class_body_lines(lines, i, max_lines=40)
+                loop_text = "\n".join(w[1] for w in loop if not w[1].strip().startswith("//"))
+                report_index = None
+                for idx, w_line in loop:
+                    if SRC_LINE_CALL_RE.search(w_line):
+                        report_index = idx
+                        break
+                if report_index is None:
+                    continue
+                m2 = SELECTOR_WIRING_RE.search(loop_text)
+                handler = m2.group(1) if m2 else next(
+                    (name for name in CLOSURE_CALL_RE.findall(loop_text)
+                     if (method_body_text(lines, name)[0] or "") and
+                     SELECTION_MUTATION_RE.search(method_body_text(lines, name)[0])),
+                    None,
+                )
+                if handler is None:
+                    continue
+                handler_text, _ = method_body_text(lines, handler)
+                if handler_text is None or not SELECTION_MUTATION_RE.search(handler_text):
+                    continue
+                add(report_index, SELECTION_MUTATION_RE.search(handler_text).group(1),
+                    "the .selected trait")
+    return findings
+
+
+def resolve_state_verify_findings(defects, verifies):
+    """
+    Drops every VERIFY finding that lands on an element already carrying a state defect, and
+    collapses duplicates. Two checks can legitimately reach the same correctly-wired control
+    from different angles (a busy button is both "has a value" and "has .disabled"), and a
+    control with a real defect must never also be told it looks fine — the suppression lives
+    here, once, rather than in each check's own exit paths.
+    """
+    defect_keys = {(str(f["file"]), f["line"]) for f in defects}
+    kept, seen = [], set()
+    for f in verifies:
+        key = (str(f["file"]), f["line"])
+        # A shared class is condemned by a defect on any ONE of its instances: the buggy code
+        # is the class, so no instance of it may be reported as looking fine.
+        group = {(str(f["file"]), line) for line in f.pop("_group", [f["line"]])}
+        if group & defect_keys or key in seen:
+            continue
+        seen.add(key)
+        kept.append(f)
+    return kept
+
+
+
+# ---------------------------------------------------------------------------
+# SwiftUI text resize — WCAG 1.4.4 (BB40031 / BB40032)
+# ---------------------------------------------------------------------------
+#
+# The runtime scan cannot answer this one for SwiftUI. DynamicTypeWorkflow reads
+# `adjustsFontForContentSizeCategory` off a UILabel, and a SwiftUI `Text` is not a UILabel —
+# it never appears in that traversal at all, so a SwiftUI screen reported nothing either way.
+# The accessibility tree carries a label, a value and a frame, but no font, so there is
+# nothing to read there either.
+#
+# Source is where the answer actually lives, and it is unambiguous:
+#
+#   .font(.system(size: 17))                      fixed   — does NOT scale
+#   .font(.custom("Helvetica", size: 15))         fixed   — does NOT scale
+#   .font(.body) / .font(.system(.body))          scales
+#   .font(.custom("Helvetica", size: 15, relativeTo: .body))   scales
+#
+# `relativeTo:` is the whole distinction for the custom form, and `.system(size:)` has no
+# scaling form at all — which is why a fixed point size is reported as a defect rather than a
+# thing to confirm by hand.
+
+FONT_MODIFIER_RE = re.compile(r'\.font\s*\(')
+# The leading dot matters: the usual spelling is `.font(.system(size: 17))`, where the
+# argument itself starts with a dot. An earlier version of these patterns allowed only
+# `system(` and `Font.system(`, so every real fixed-size font fell through to the scalable
+# branch and the Fail tier reported five passes.
+FIXED_SYSTEM_FONT_RE = re.compile(r'\.font\s*\(\s*(?:Font\s*)?\.\s*system\s*\(\s*size\s*:')
+CUSTOM_FONT_RE = re.compile(r'\.font\s*\(\s*(?:Font\s*)?\.\s*custom\s*\(')
+RELATIVE_TO_RE = re.compile(r'relativeTo\s*:')
+
+
+def check_swiftui_text_resize(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue                      # prose in a doc comment, not code
+            if not FONT_MODIFIER_RE.search(stripped):
+                continue
+
+            # The call can wrap, so judge the modifier plus a couple of following lines —
+            # `relativeTo:` in particular is usually pushed onto its own line.
+            window = " ".join(lines[i:min(i + 3, len(lines))])
+
+            fixed = False
+            if FIXED_SYSTEM_FONT_RE.search(window):
+                fixed = True                  # .system(size:) has no scaling form
+            elif CUSTOM_FONT_RE.search(window) and not RELATIVE_TO_RE.search(window):
+                fixed = True                  # .custom(size:) scales only with relativeTo:
+
+            # Attach the finding to the element `.srcLine()` tags, so the Swift side can
+            # match it to a live element by the same "<basename>:<line>" identity every other
+            # source check uses.
+            anchor = nearest_following_src_line(lines, i)
+            if anchor is None:
+                continue
+
+            findings.append({
+                "check": "SWIFTUI_FIXED_FONT_SIZE" if fixed else "SWIFTUI_SCALABLE_FONT",
+                "severity": "FAIL" if fixed else "PASS",
+                "file": path,
+                "line": anchor + 1,
+                "detail": (
+                    "text is set at a fixed point size, so it does not grow when the reader raises their text size"
+                    if fixed else
+                    "text uses a Dynamic Type text style, so it grows with the reader's text size"
+                ),
+            })
+    return findings
+
+
+
+# ---------------------------------------------------------------------------
+# SwiftUI text clipping — WCAG 1.4.4 (BB40033 / BB40030)
+# ---------------------------------------------------------------------------
+#
+# Source again, and for a harder reason than the font check. `_UIHostingView` has no
+# subviews at all — SwiftUI draws its text directly rather than into a UILabel — so there is
+# no view to measure, no contentSize to compare against bounds, and nothing the runtime
+# clipping check can read. Measured, not assumed: a UIHostingController holding two Text
+# views reports exactly one view in its hierarchy, the host itself.
+#
+# WHAT THIS CHECK MEANS, AND HOW IT DIFFERS FROM THE UIKIT RULE
+#
+# The UIKit rule measures: it asks whether this label's text, at this font, exceeds these
+# bounds right now. Source cannot answer that — the string, the font and the container width
+# only meet at layout time.
+#
+# So the SwiftUI verdict is about configuration instead: text pinned to a fixed width with a
+# single line and an explicit truncation mode exists to be cut, and text left free to grow
+# cannot be. Both are provable from the modifier chain, and neither depends on guessing how
+# wide a string renders.
+#
+# That is a real difference in meaning between the two platforms, and it is why the FAIL
+# shape below requires all three modifiers rather than firing on `.lineLimit(1)` alone — a
+# one-line title that fits is not a defect, and flagging it would bury the rows that matter.
+
+TRUNCATION_MODE_RE = re.compile(r'\.truncationMode\s*\(')
+LINE_LIMIT_RE = re.compile(r'\.lineLimit\s*\(\s*([0-9]+)\s*\)')
+FIXED_FRAME_RE = re.compile(r'\.frame\s*\([^)]*\b(?:width|height)\s*:\s*[0-9]')
+GROWTH_RE = re.compile(r'\.minimumScaleFactor\s*\(|\.fixedSize\s*\(')
+TEXT_VIEW_RE = re.compile(r'\bText\s*\(')
+
+
+def check_swiftui_text_clipping(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if not TEXT_VIEW_RE.search(stripped):
+                continue
+
+            anchor = nearest_following_src_line(lines, i)
+            if anchor is None:
+                continue
+            chain = " ".join(lines[i:anchor + 1])
+
+            # Free to grow, explicitly: a scale factor or fixedSize means the text is never
+            # cut, whatever else the chain says.
+            if GROWTH_RE.search(chain):
+                clipped = False
+            else:
+                line_limit = LINE_LIMIT_RE.search(chain)
+                capped = line_limit is not None and int(line_limit.group(1)) <= 2
+                clipped = (capped
+                           and TRUNCATION_MODE_RE.search(chain) is not None
+                           and FIXED_FRAME_RE.search(chain) is not None)
+
+            findings.append({
+                "check": "SWIFTUI_TEXT_CLIPPED" if clipped else "SWIFTUI_TEXT_NOT_CLIPPED",
+                "severity": "FAIL" if clipped else "PASS",
+                "file": path,
+                "line": anchor + 1,
+                "detail": (
+                    "text is pinned to a fixed frame with a line limit and an explicit truncation mode — it is configured to be cut off"
+                    if clipped else
+                    "text is free to grow to the size it needs, so it is not cut off"
+                ),
+            })
+    return findings
+
+
+# MARK: - Hidden from screen reader (BB40046 / BB40057)
+#
+# A SwiftUI view marked .accessibilityHidden(true) is never handed to the hosting view's
+# accessibility tree, so there is nothing at runtime to inspect — the verdict can only come
+# from the source. The finding is keyed to the control's `.srcLine()` like every other check,
+# but no live element will carry that tag; the framework reports it from the screen's other
+# elements in the same file (see ScreenReaderHiddenWorkflow).
+#
+#   SWIFTUI_HIDDEN_INTERACTIVE  Button/Toggle/Slider/... hidden — unreachable, a Fail
+#   SWIFTUI_HIDDEN_CONTENT      Text/Label/described Image hidden — may be right, a Validate
+#
+# Only a literal `true` counts; `.accessibilityHidden(someFlag)` is decided at runtime.
+
+HIDDEN_TRUE_RE = re.compile(r'\.accessibilityHidden\s*\(\s*true\s*\)')
+STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+INTERACTIVE_VIEW_RE = re.compile(
+    r'^\s*(?:Button|Toggle|Slider|Stepper|Picker|TextField|SecureField|TextEditor|DatePicker|'
+    r'ColorPicker|Link|Menu|NavigationLink|ShareLink)\b')
+CONTENT_VIEW_RE = re.compile(r'^\s*(?:Text|Label|Image)\b')
+CONTAINER_VIEW_RE = re.compile(
+    r'^\s*(?:VStack|HStack|ZStack|Group|Section|LazyVStack|LazyHStack|ScrollView|List|Form)\b')
+ACCESSIBILITY_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*"([^"]*)"')
+
+
+def modifiers_at_depth_zero(window_lines):
+    """The window's text with every closure body blanked out, so a modifier on a child view
+    written inside `{ ... }` is never mistaken for one on the construct itself. Parenthesised
+    arguments are kept — `.accessibilityHidden(true)` is one."""
+    text = STRING_LITERAL_RE.sub('""', "\n".join(l for _, l in window_lines))
+    out, depth = [], 0
+    for ch in text:
+        if ch == "{":
+            if depth == 0:
+                out.append(ch)
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def check_swiftui_hidden_from_screen_reader(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+
+        # Pass 1: containers hidden as a whole — everything inside them goes with them.
+        hidden_ranges = []
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//") or not CONTAINER_VIEW_RE.search(line):
+                continue
+            window = modifier_chain_window(lines, i, max_lines=200)
+            if HIDDEN_TRUE_RE.search(modifiers_at_depth_zero(window)):
+                hidden_ranges.append((window[0][0], window[-1][0]))
+
+        # Pass 2: each control or piece of content, hidden by itself or by a container.
+        claimed = []
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            interactive = INTERACTIVE_VIEW_RE.search(line) is not None
+            content = not interactive and CONTENT_VIEW_RE.search(line) is not None
+            if not (interactive or content):
+                continue
+            if any(a <= i <= b for a, b in claimed):
+                continue
+
+            window = modifier_chain_window(lines, i, max_lines=60)
+            chain = "\n".join(l for _, l in window)
+            own = HIDDEN_TRUE_RE.search(modifiers_at_depth_zero(window)) is not None
+            by_container = any(a < i <= b for a, b in hidden_ranges)
+            if not (own or by_container):
+                continue
+
+            src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src:
+                continue
+            anchor = src[-1]
+
+            label_match = ACCESSIBILITY_LABEL_RE.search(chain)
+            named = label_match.group(1) if label_match else ""
+            if content and stripped.startswith("Image") and not named:
+                continue  # an undescribed image is decoration — hiding it is correct
+            if not named:
+                m = QUOTED_LABEL_RE.search(chain)
+                named = m.group(1) if m else ""
+
+            where = ("marked .accessibilityHidden(true)" if own
+                     else "inside a container marked .accessibilityHidden(true)")
+            if interactive:
+                claimed.append((window[0][0], window[-1][0]))
+                findings.append({
+                    "check": "SWIFTUI_HIDDEN_INTERACTIVE",
+                    "severity": "FAIL",
+                    "file": path,
+                    "line": anchor + 1,
+                    "element": named,
+                    "detail": f"control is {where}, so VoiceOver and Switch Control cannot reach it",
+                })
+            else:
+                findings.append({
+                    "check": "SWIFTUI_HIDDEN_CONTENT",
+                    "severity": "VALIDATE",
+                    "file": path,
+                    "line": anchor + 1,
+                    "element": named,
+                    "detail": f"content is {where} — confirm a screen-reader user gets it another way",
+                })
+    return findings
+
+
+# MARK: - Focus ring and inline links (BB40117 / BB40119 / BB40306)
+#
+# SwiftUI draws a focus ring in a display list: there is no layer to read at runtime, so the ring
+# is judged where it is written. A control is `.focused(...)` / `.focusable(...)` and draws its
+# ring as `.overlay(<shape>.stroke(<colour>, lineWidth: N))`.
+#
+#   SWIFTUI_FOCUS_RING_CONTRAST     the stroke colour is under 3:1 against the background
+#   SWIFTUI_FOCUS_RING_COLOR_ONLY   the ring is a hairline (<= 1pt) with no shadow or scale cue
+#   SWIFTUI_INLINE_LINK_COLOR_ONLY  a link inside running text with no underline
+#
+# Colours are read from `Color(hex: "#RRGGBB")` and a few system names; anything else cannot be
+# measured from source and is left alone rather than guessed at.
+
+FOCUS_CONTROL_RE = re.compile(
+    r'^\s*(?:TextField|SecureField|TextEditor|Button|Toggle|Picker|Stepper|Slider|DatePicker|Link|Menu)\b')
+FOCUSED_RE = re.compile(r'\.focused\s*\(|\.focusable\s*\(')
+HEX_COLOR_RE = re.compile(r'Color\s*\(\s*hex\s*:\s*"#?([0-9A-Fa-f]{6})"\s*\)')
+SYSTEM_COLORS = {
+    "black": (0, 0, 0), "white": (255, 255, 255), "gray": (142, 142, 147),
+    "blue": (0, 122, 255), "red": (255, 59, 48), "green": (52, 199, 89),
+    "orange": (255, 149, 0), "yellow": (255, 204, 0), "purple": (175, 82, 222),
+}
+
+
+def relative_luminance_rgb(rgb):
+    def linear(c):
+        c = c / 255.0
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = rgb
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+
+def contrast_ratio_rgb(a, b):
+    la, lb = relative_luminance_rgb(a), relative_luminance_rgb(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def first_measurable_color(expr):
+    """The first colour in `expr` that is neither clear nor unmeasurable, as (r, g, b)."""
+    candidates = []
+    for m in HEX_COLOR_RE.finditer(expr):
+        h = m.group(1)
+        candidates.append((m.start(), (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))))
+    for m in re.finditer(r'(?:Color)?\.(black|white|gray|blue|red|green|orange|yellow|purple)\b', expr):
+        candidates.append((m.start(), SYSTEM_COLORS[m.group(1)]))
+    candidates.sort(key=lambda c: c[0])
+    return candidates[0][1] if candidates else None
+
+
+def balanced_call_body(text, open_paren_idx):
+    depth = 0
+    for k in range(open_paren_idx, len(text)):
+        if text[k] == "(":
+            depth += 1
+        elif text[k] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1:k]
+    return None
+
+
+def source_label(chain):
+    m = QUOTED_LABEL_RE.search(chain)
+    return m.group(1) if m else ""
+
+
+def check_swiftui_focus_ring(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//") or not FOCUS_CONTROL_RE.search(line):
+                continue
+            window = modifier_chain_window(lines, i, max_lines=60)
+            chain = "\n".join(l for _, l in window)
+            if not FOCUSED_RE.search(chain):
+                continue
+            src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src:
+                continue
+            anchor = src[-1]
+
+            overlay_at = chain.find(".overlay(")
+            if overlay_at < 0:
+                continue
+            body = balanced_call_body(chain, overlay_at + len(".overlay"))
+            stroke_at = body.find(".stroke(") if body else -1
+            if stroke_at < 0:
+                continue
+            stroke = balanced_call_body(body, stroke_at + len(".stroke"))
+            if stroke is None:
+                continue
+
+            width_match = re.search(r'lineWidth\s*:\s*([0-9.]+)', stroke)
+            width = float(width_match.group(1)) if width_match else 1.0
+            ring = first_measurable_color(stroke)
+
+            # What the ring sits on: the control's own opaque fill if it says so, else white.
+            background = (255, 255, 255)
+            bg_match = re.search(r'\.background\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)', chain)
+            if bg_match:
+                bg = first_measurable_color(bg_match.group(1))
+                if bg:
+                    background = bg
+
+            name = source_label(chain)
+            if ring is not None:
+                ratio = contrast_ratio_rgb(ring, background)
+                if ratio < 3.0:
+                    findings.append({
+                        "check": "SWIFTUI_FOCUS_RING_CONTRAST", "severity": "FAIL",
+                        "file": path, "line": anchor + 1, "element": name,
+                        "detail": f"focus ring contrast ratio {ratio:.2f}:1 is below 3:1 minimum — focus indicator may be difficult to perceive",
+                    })
+            has_weight_cue = width >= 2.0 or re.search(r'\.shadow\s*\(|\.scaleEffect\s*\(', chain)
+            if not has_weight_cue:
+                findings.append({
+                    "check": "SWIFTUI_FOCUS_RING_COLOR_ONLY", "severity": "FAIL",
+                    "file": path, "line": anchor + 1, "element": name,
+                    "detail": f"focus indicator is a {width:g}pt line with no shadow — only its colour tells it apart; add weight (2pt or more) or a shadow",
+                })
+    return findings
+
+
+# MARK: - Focus indicator contrast (BB40117) and colour alone (BB40119) — SwiftUI and UIKit source
+#
+# A ring is judged only when its colour is tied to focus in the source; a plain static border is
+# not a focus indicator and is not judged. Ported from the A11yLinter rule
+# `focus_indicator_color_contrast` (FocusIndicatorAnalyzer), same decisions:
+#
+#   ring slots   SwiftUI  .stroke( / .strokeBorder( / .border(
+#                UIKit    <receiver>.borderColor / shadowColor / strokeColor = <colour>
+#   focus gating the slot's colour is the focused branch of `cond ? a : b`, or sits inside
+#                `if <focused> { ... }` (the `else` when negated), inside
+#                `.overlay(<focused> ? ring : nil)`, or the stroke carries a focus-gated argument
+#                (`lineWidth: isFocused ? 2 : 0`)
+#   focused      isFocused / hasFocus / isFocusing, any `@FocusState var x`, any
+#                `@Environment(\.isFocused) var x`, `focus == .field`, `x != nil`, and
+#                `context.nextFocusedView === self` / `previouslyFocusedView !== self`
+#   surface      SwiftUI: the ring chain's own `.background(...)`, else white.
+#                UIKit: the owner's `backgroundColor =` (or the class's own), else the page's.
+#   contrast     ring against surface under 3:1 -> FOCUS_RING_CONTRAST. A fully transparent colour
+#                is "no indicator", not a failure. Colours that cannot be read from source
+#                (asset names, computed values) are left alone.
+#   colour only  a focused ring that is a hairline (<= 1pt) with no shadow -> FOCUS_RING_COLOR_ONLY
+#
+# Checks: SWIFTUI_FOCUS_RING_CONTRAST / SWIFTUI_FOCUS_RING_COLOR_ONLY (anchored at the control's
+# `.srcLine()`), UIKIT_FOCUS_RING_CONTRAST / UIKIT_FOCUS_RING_COLOR_ONLY (anchored at the
+# `.srcLine()` of the control the ring belongs to, or of each instantiation of the class that
+# draws it).
+
+FOCUS_DEFAULT_NAMES = ("isFocused", "hasFocus", "isFocusing")
+FOCUS_STATE_RE = re.compile(r'@FocusState\b[^\n]*?\bvar\s+(\w+)')
+FOCUS_ENV_RE = re.compile(r'@Environment\s*\(\s*\\\.isFocused\s*\)[^\n]*?\bvar\s+(\w+)')
+NEXT_FOCUSED_RE = re.compile(r'\bnextFocused(?:View|Item)\s*(===?|!==?)\s*self\b')
+PREV_FOCUSED_RE = re.compile(r'\bpreviouslyFocused(?:View|Item)\s*(===?|!==?)\s*self\b')
+FOCUS_IF_RE = re.compile(r'\bif\s+([^{}]+?)\s*\{')
+FOCUS_SWIFTUI_RING_RE = re.compile(r'\.(?:stroke|strokeBorder|border)\s*\(')
+FOCUS_UIKIT_RING_RE = re.compile(r'(?<!\w)((?:\w+\s*\.\s*)*?)(?:borderColor|shadowColor|strokeColor)\s*=(?!=)\s*')
+FOCUS_CLEAR_COLOR_RE = re.compile(r'(?:UIColor\.|Color\.|(?<![\w)\]]))\.?clear\b')
+FOCUS_NAMED_COLORS = dict(SYSTEM_COLORS)
+FOCUS_NAMED_COLORS.update({
+    "systemBlue": (0, 122, 255), "systemRed": (255, 59, 48), "systemGreen": (52, 199, 89),
+    "systemGray": (142, 142, 147), "systemOrange": (255, 149, 0), "systemPurple": (175, 82, 222),
+})
+
+
+def _focus_names_alternation(text):
+    names = list(FOCUS_DEFAULT_NAMES)
+    for regex in (FOCUS_STATE_RE, FOCUS_ENV_RE):
+        names.extend(m.group(1) for m in regex.finditer(text))
+    return "|".join(re.escape(n) for n in sorted(set(names)))
+
+
+def focus_polarity(condition, alternation):
+    """'focused' / 'unfocused' for a condition that is true while focused / unfocused, else None."""
+    cond = condition.strip()
+    if "||" in cond:
+        return None
+    m = NEXT_FOCUSED_RE.search(cond)
+    if m:
+        return "unfocused" if m.group(1).startswith("!") else "focused"
+    m = PREV_FOCUSED_RE.search(cond)
+    if m:
+        return "focused" if m.group(1).startswith("!") else "unfocused"
+    m = re.search(r'(!?)\s*(?:self\s*\.\s*)?\b(?:' + alternation +
+                  r')\b(?:\s*(==|!=)\s*(nil|true|false|\.?\w+))?', cond)
+    if not m:
+        return None
+    flip = {"focused": "unfocused", "unfocused": "focused"}
+    result = "focused"
+    if m.group(1):
+        result = flip[result]
+    if m.group(2):
+        is_equals = m.group(2) == "=="
+        means_unfocused = m.group(3) in ("nil", "false")
+        if is_equals == means_unfocused:
+            result = flip[result]
+    return result
+
+
+def matching_close(text, open_idx):
+    """Index of the bracket closing the one at `open_idx` (strings and comments skipped)."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    i = open_idx
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = len(text) if nl < 0 else nl
+            continue
+        elif c in pairs:
+            stack.append(pairs[c])
+        elif c in ")]}":
+            if not stack or stack.pop() != c:
+                return None
+            if not stack:
+                return i
+        i += 1
+    return None
+
+
+def _continues_ternary(text, nl):
+    before = nl - 1
+    while before >= 0 and text[before] in " \t\r\n":
+        before -= 1
+    after = nl + 1
+    while after < len(text) and text[after] in " \t\r\n":
+        after += 1
+    ends_with_op = before >= 0 and text[before] in "?:"
+    starts_with_op = (after + 1 < len(text) and text[after] in "?:" and text[after + 1] in " \t\r\n")
+    return ends_with_op or starts_with_op
+
+
+def find_ternary(text, start, stop_at_newline):
+    """`condition ? a : b` starting at `start` as (condition, (true_lo, true_hi), (false_lo, false_hi)).
+    Ends at the enclosing `,` / `)` or, for a statement, the line end. `?.`, `??`, `x?` are not ternaries."""
+    depth, question, colon, i = 0, None, None, start
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "\n" and stop_at_newline and depth == 0:
+            if not _continues_ternary(text, i):
+                break
+        elif c == "," and depth == 0:
+            break
+        elif c == "?" and depth == 0 and question is None:
+            before = text[i - 1] if i > start else " "
+            after = text[i + 1] if i + 1 < len(text) else " "
+            if before in " \t\r\n" and after in " \t\r\n":
+                question = i
+        elif c == ":" and depth == 0 and question is not None and colon is None:
+            colon = i
+        i += 1
+    if question is None or colon is None:
+        return None
+
+    def skip_ws(j):
+        while j < i and text[j] in " \t\r\n":
+            j += 1
+        return j
+
+    true_lo, false_lo = skip_ws(question + 1), skip_ws(colon + 1)
+    return (text[start:question], (true_lo, max(true_lo, colon)), (false_lo, max(false_lo, i)))
+
+
+def _focused_bodies(text, alternation):
+    bodies = []
+    for m in FOCUS_IF_RE.finditer(text):
+        cond = m.group(1)
+        if "let " in cond:
+            continue
+        polarity = focus_polarity(cond, alternation)
+        if polarity is None:
+            continue
+        open_idx = m.end() - 1
+        close = matching_close(text, open_idx)
+        if close is None:
+            continue
+        if polarity == "focused":
+            bodies.append((open_idx + 1, close))
+            continue
+        j = close + 1
+        while j < len(text) and text[j] in " \t\r\n":
+            j += 1
+        if text.startswith("else", j):
+            j += 4
+            while j < len(text) and text[j] in " \t\r\n":
+                j += 1
+            if j < len(text) and text[j] == "{":
+                end = matching_close(text, j)
+                if end is not None:
+                    bodies.append((j + 1, end))
+    return bodies
+
+
+def _scope_head(text, open_idx):
+    """The token just before a bracket: `.overlay` for `.overlay(`."""
+    j = open_idx - 1
+    while j >= 0 and text[j] in " \t\r\n":
+        j -= 1
+    k = j
+    while k >= 0 and (text[k].isalnum() or text[k] in "_."):
+        k -= 1
+    return text[k + 1:j + 1]
+
+
+def _enclosing_parens(text, offset):
+    """(open, close) of every `(` pair around `offset`, innermost first."""
+    found, stack, i = [], [], 0
+    pairs = []
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = len(text) if nl < 0 else nl
+            continue
+        elif c == "(":
+            stack.append(i)
+        elif c == ")" and stack:
+            pairs.append((stack.pop(), i))
+        i += 1
+    for o, cl in pairs:
+        if o < offset < cl:
+            found.append((o, cl))
+    return sorted(found, key=lambda p: -p[0])
+
+
+def parse_focus_color(text, lo, hi):
+    """First colour expression in text[lo:hi] as (rgb, alpha); (None, 0) when it is `.clear`;
+    None when nothing measurable is there."""
+    seg = text[lo:hi]
+    candidates = []
+    for m in re.finditer(r'(?:Color|UIColor)\s*\(\s*hex\s*:\s*"#?([0-9A-Fa-f]{6})"\s*\)', seg):
+        h = m.group(1)
+        candidates.append((m.start(), m.end(), (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)), 1.0))
+    for m in re.finditer(r'(?:Color|UIColor)\s*\(\s*red\s*:\s*([\d.]+)\s*,\s*green\s*:\s*([\d.]+)\s*,\s*blue\s*:\s*([\d.]+)'
+                         r'(?:\s*,\s*(?:alpha|opacity)\s*:\s*([\d.]+))?', seg):
+        rgb = tuple(round(float(m.group(k)) * 255) for k in (1, 2, 3))
+        candidates.append((m.start(), m.end(), rgb, float(m.group(4)) if m.group(4) else 1.0))
+    names = "|".join(sorted(FOCUS_NAMED_COLORS, key=len, reverse=True))
+    for m in re.finditer(r'(?:UIColor\.|Color\.|(?<![\w)\]]\s)(?<![\w)\]]))\.?(' + names + r')\b', seg):
+        candidates.append((m.start(), m.end(), FOCUS_NAMED_COLORS[m.group(1)], 1.0))
+    for m in re.finditer(r'(?:UIColor\.|Color\.|(?<![\w)\]]))\.clear\b|\bUIColor\.clear\b|\bColor\.clear\b', seg):
+        candidates.append((m.start(), m.end(), None, 0.0))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0])
+    start, end, rgb, alpha = candidates[0]
+    tail = seg[end:end + 40]
+    mod = re.match(r'\s*\.(?:opacity|withAlphaComponent)\s*\(\s*([\d.]+)\s*\)', tail)
+    if mod:
+        alpha *= float(mod.group(1))
+    return rgb, alpha
+
+
+class _FocusFile:
+    """One source file's focus context: conditions, bodies and the colour/width readers."""
+
+    def __init__(self, text):
+        self.text = text
+        self.alternation = _focus_names_alternation(text)
+        self.bodies = _focused_bodies(text, self.alternation)
+
+    def in_focused_body(self, offset):
+        return any(lo <= offset < hi for lo, hi in self.bodies)
+
+    def in_focused_overlay_branch(self, offset):
+        for o, _cl in _enclosing_parens(self.text, offset):
+            if _scope_head(self.text, o) != ".overlay":
+                continue
+            tern = find_ternary(self.text, o + 1, False)
+            if not tern:
+                continue
+            polarity = focus_polarity(tern[0], self.alternation)
+            if polarity is None:
+                continue
+            lo, hi = tern[1] if polarity == "focused" else tern[2]
+            if lo <= offset < hi:
+                return True
+        return False
+
+    def gated_range(self, value_start, call_lo, args, stop_at_newline, value_end=None):
+        """The (lo, hi) of the text that shows while focused, or None when not focus-tied."""
+        tern = find_ternary(self.text, value_start, stop_at_newline)
+        if tern:
+            polarity = focus_polarity(tern[0], self.alternation)
+            if polarity is None:
+                return None
+            return tern[1] if polarity == "focused" else tern[2]
+        end = value_end if value_end is not None else (args[1] if args else value_start)
+        if self.in_focused_body(call_lo) or self.in_focused_overlay_branch(call_lo):
+            return (value_start, end)
+        if args:
+            gated = re.search(r'(!?)\s*(?:self\s*\.\s*)?\b(?:' + self.alternation + r')\b\s+\?\s',
+                              self.text[args[0]:args[1]])
+            if gated and not gated.group(1):
+                return (value_start, end)
+        return None
+
+    def number_after(self, label, lo, hi, polarity_range=None):
+        """A numeric `label: N` / `label = N` in text[lo:hi], following a focus ternary."""
+        seg = self.text[lo:hi]
+        m = re.search(label + r'\s*[:=](?!=)\s*', seg)
+        if not m:
+            return None
+        start = lo + m.end()
+        tern = find_ternary(self.text, start, True)
+        if tern:
+            polarity = focus_polarity(tern[0], self.alternation)
+            if polarity is None:
+                return None
+            r = tern[1] if polarity == "focused" else tern[2]
+            n = re.match(r'\s*([0-9.]+)', self.text[r[0]:r[1]])
+        else:
+            n = re.match(r'\s*([0-9.]+)', self.text[start:start + 20])
+        return float(n.group(1)) if n else None
+
+
+def _page_background(text):
+    m = re.search(r'\bview\s*\.\s*backgroundColor\s*=\s*', text)
+    if m:
+        parsed = parse_focus_color(text, m.end(), min(len(text), m.end() + 80))
+        if parsed and parsed[0] is not None:
+            return parsed[0]
+    return (255, 255, 255)
+
+
+def _statement_range(text, start):
+    i = start
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "\n" and depth == 0 and not _continues_ternary(text, i):
+            break
+        i += 1
+    return i
+
+
+def check_focus_ring_contrast(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        swiftui = "import SwiftUI" in text
+        uikit = "import UIKit" in text
+        if not (swiftui or uikit):
+            continue
+        ff = _FocusFile(text)
+        if not ff.bodies and not re.search(r'\?\s', text):
+            continue
+        lines = text.splitlines()
+        offsets = [0]
+        for ln in lines:
+            offsets.append(offsets[-1] + len(ln) + 1)
+
+        def line_of(offset):
+            lo, hi = 0, len(lines) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if offsets[mid] <= offset:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
+        seen = set()
+
+        def add(check, severity, anchor_line, element, detail):
+            key = (check, anchor_line)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor_line + 1, "element": element, "detail": detail})
+
+        if swiftui:
+            for m in FOCUS_SWIFTUI_RING_RE.finditer(text):
+                if text[:m.start()].rstrip().endswith("//") or lines[line_of(m.start())].strip().startswith("//"):
+                    continue
+                arg_start = m.end()
+                close = matching_close(text, arg_start - 1)
+                if close is None:
+                    continue
+                args = (arg_start, close)
+                gated = ff.gated_range(arg_start, m.start(), args, False)
+                if gated is None:
+                    continue
+                parsed = parse_focus_color(text, gated[0], gated[1])
+                if not parsed or parsed[0] is None or parsed[1] <= 0:
+                    continue
+                ring_rgb = parsed[0]
+
+                # The chain this ring belongs to, and the `.srcLine()` that names its control.
+                idx = line_of(m.start())
+                head = idx
+                while head > 0:
+                    prev = lines[head].strip()
+                    if prev.startswith(("TextField", "SecureField", "TextEditor", "Button", "Toggle", "Picker",
+                                        "Stepper", "Slider", "DatePicker", "Link", "Menu")):
+                        break
+                    head -= 1
+                    if head == 0:
+                        break
+                window = modifier_chain_window(lines, head, max_lines=80)
+                if not any(w[0] == idx for w in window) and not (window[0][0] <= idx <= window[-1][0]):
+                    continue
+                src = [i for i, l in window if SRC_LINE_CALL_RE.search(l)]
+                if not src:
+                    continue
+                anchor = src[-1]
+                chain_lo, chain_hi = offsets[window[0][0]], offsets[window[-1][0] + 1]
+                chain = text[chain_lo:chain_hi]
+
+                background = (255, 255, 255)
+                for bm in re.finditer(r'\.background\s*\(', chain):
+                    abs_pos = chain_lo + bm.start()
+                    if args[0] <= abs_pos <= args[1]:
+                        continue  # a background drawn inside the ring is not what is behind it
+                    bg = first_measurable_color(balanced_call_body(chain, bm.end() - 1) or "")
+                    if bg:
+                        background = bg
+                        break
+                else:
+                    background = _page_background(text) if "view." in text else (255, 255, 255)
+
+                name = source_label(chain)
+                ratio = contrast_ratio_rgb(ring_rgb, background)
+                if ratio < 3.0:
+                    add("SWIFTUI_FOCUS_RING_CONTRAST", "FAIL", anchor, name,
+                        f"focus ring contrast ratio {ratio:.2f}:1 is below 3:1 minimum — focus indicator may be difficult to perceive")
+                width = ff.number_after(r'(?:lineWidth|width)', args[0], args[1])
+                width = 1.0 if width is None else width
+                has_cue = width >= 2.0 or re.search(r'\.shadow\s*\(|\.scaleEffect\s*\(', chain)
+                if not has_cue:
+                    add("SWIFTUI_FOCUS_RING_COLOR_ONLY", "FAIL", anchor, name,
+                        f"focus indicator is a {width:g}pt line with no shadow — only its colour tells it apart; add weight (2pt or more) or a shadow")
+
+        if uikit and not swiftui:
+            class_spans = [(cm.start(), matching_close(text, text.find("{", cm.end())), cm.group(1))
+                           for cm in re.finditer(r'\bclass\s+(\w+)\s*:[^{]*\{', text)]
+            for m in FOCUS_UIKIT_RING_RE.finditer(text):
+                if lines[line_of(m.start())].strip().startswith("//"):
+                    continue
+                value_start = m.end()
+                stmt_end = _statement_range(text, value_start)
+                gated = ff.gated_range(value_start, m.start(), None, True, value_end=stmt_end)
+                if gated is None:
+                    continue
+                parsed = parse_focus_color(text, gated[0], gated[1])
+                if not parsed or parsed[0] is None or parsed[1] <= 0:
+                    continue
+                ring_rgb = parsed[0]
+
+                receiver = m.group(1)
+                parts = [p.strip() for p in receiver.split(".") if p.strip()]
+                owner = parts[0] if parts and parts[0] not in ("self", "layer") else None
+
+                # Which control the ring belongs to, and where its `.srcLine()` is.
+                anchors, element = [], owner or ""
+                if owner:
+                    for j, ln in enumerate(lines):
+                        if re.search(r'\b(?:let|var)\s+' + re.escape(owner) + r'\b', ln) and SRC_LINE_CALL_RE.search(ln):
+                            anchors.append(j)
+                            break
+                else:
+                    for lo, hi, cname in class_spans:
+                        if hi is not None and lo < m.start() < hi:
+                            anchors = instantiation_src_lines(lines, cname)
+                            element = cname
+                            break
+                if not anchors:
+                    continue
+
+                # Surface: the owner's own fill, else the page's.
+                page = _page_background(text)
+                bg_re = (r'\b' + re.escape(owner) + r'\s*\.\s*backgroundColor\s*=\s*') if owner \
+                    else r'(?<![\w.])(?:self\s*\.\s*)?backgroundColor\s*=\s*'
+                background = page
+                bm = re.search(bg_re, text)
+                if bm:
+                    p = parse_focus_color(text, bm.end(), _statement_range(text, bm.end()))
+                    if p and p[0] is not None and p[1] > 0:
+                        background = p[0]
+
+                ratio = contrast_ratio_rgb(ring_rgb, background)
+                # The scope the ring is written in: widths and shadows are read from the same function.
+                scope_lo, scope_hi = 0, len(text)
+                for o, cl in sorted(((o, matching_close(text, o)) for o in
+                                     [i for i, ch in enumerate(text) if ch == "{" and i < m.start()]),
+                                    key=lambda p: -p[0]):
+                    if cl is not None and o < m.start() < cl and re.search(r'\bfunc\b', text[max(0, o - 160):o]):
+                        scope_lo, scope_hi = o, cl
+                        break
+                recv = re.escape(receiver) if receiver else ""
+                width = None
+                for wm in re.finditer(r'(?<!\w)' + recv + r'borderWidth\s*=(?!=)\s*', text[scope_lo:scope_hi]):
+                    pos = scope_lo + wm.end()
+                    g = ff.gated_range(pos, scope_lo + wm.start(), None, True, value_end=_statement_range(text, pos))
+                    if g is None:
+                        continue
+                    n = re.match(r'\s*([0-9.]+)', text[g[0]:g[1]])
+                    if n:
+                        width = float(n.group(1))
+                        break
+                width = 1.0 if width is None else width
+                shadow = False
+                for sm in re.finditer(r'(?<!\w)' + recv + r'shadowOpacity\s*=(?!=)\s*', text[scope_lo:scope_hi]):
+                    pos = scope_lo + sm.end()
+                    g = ff.gated_range(pos, scope_lo + sm.start(), None, True, value_end=_statement_range(text, pos))
+                    if g is None:
+                        continue
+                    n = re.match(r'\s*([0-9.]+)', text[g[0]:g[1]])
+                    if n and float(n.group(1)) > 0:
+                        shadow = True
+
+                for anchor in anchors:
+                    if ratio < 3.0:
+                        add("UIKIT_FOCUS_RING_CONTRAST", "FAIL", anchor, element,
+                            f"focus ring contrast ratio {ratio:.2f}:1 is below 3:1 minimum — focus indicator may be difficult to perceive")
+                    if width < 2.0 and not shadow:
+                        add("UIKIT_FOCUS_RING_COLOR_ONLY", "FAIL", anchor, element,
+                            f"focus indicator is a {width:g}pt line with no shadow — only its colour tells it apart; add weight (2pt or more) or a shadow")
+    return findings
+
+
+MARKDOWN_LINK_RE = re.compile(r'\[[^\]]+\]\(https?://[^)]+\)')
+TEXT_IDENT_RE = re.compile(r'^\s*Text\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)')
+TEXT_LITERAL_RE = re.compile(r'^\s*Text\s*\(\s*"')
+TEXT_OPEN_RE = re.compile(r'^\s*Text\s*\(\s*$')          # `Text(` with its argument on the next line
+TEXT_HELPER_CALL_RE = re.compile(r'Text\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\(')
+
+
+def function_body(text, name):
+    """The body of `func <name>(...) -> ... { ... }`, if the file defines it."""
+    m = re.search(r'func\s+' + re.escape(name.split(".")[-1]) + r'\s*\(', text)
+    if not m:
+        return None
+    start = text.find("{", m.end())
+    if start < 0:
+        return None
+    depth = 0
+    for k in range(start, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:k]
+    return None
+
+
+def attributed_definition(text, name):
+    """The body of `var/let <name>: AttributedString { ... }` (or `= { ... }()`), if present."""
+    m = re.search(r'(?:var|let)\s+' + re.escape(name) + r'\s*(?::\s*AttributedString)?\s*(?:=|\{)', text)
+    if not m:
+        return None
+    start = text.find("{", m.end() - 1)
+    if start < 0:
+        return text[m.start():m.start() + 800]
+    depth = 0
+    for k in range(start, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:k]
+    return None
+
+
+def check_swiftui_inline_link_colour(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            literal = TEXT_LITERAL_RE.search(line)
+            ident = TEXT_IDENT_RE.search(line)
+            opened = TEXT_OPEN_RE.search(line)
+            call = TEXT_HELPER_CALL_RE.search(line)
+            if not literal and not ident and not opened and not call:
+                continue
+            window = modifier_chain_window(lines, i, max_lines=30)
+            chain = "\n".join(l for _, l in window)
+            if not literal and not ident:
+                call = TEXT_HELPER_CALL_RE.search(re.sub(r'\s+', ' ', chain))
+                if not call:
+                    continue
+            src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src:
+                continue
+
+            link_words = None
+            underlined = bool(re.search(r'\.underline\s*\(', chain))
+            if literal:
+                m = MARKDOWN_LINK_RE.search(line)
+                if m:
+                    link_words = re.match(r'\[([^\]]+)\]', m.group(0)).group(1)
+                    before = line[:m.start()].split('"', 1)[-1]
+                    after = line[m.end():].rsplit('"', 1)[0]
+                    if not (before.strip() or after.strip()):
+                        link_words = None  # the whole text is the link: nothing to tell it from
+            elif call and not ident:
+                body = function_body(text, call.group(1))
+                if body and re.search(r'\.link\s*=', body):
+                    link_words = "link"
+                    m = re.search(r'link:\s*"([^"]+)"', chain)
+                    if m:
+                        link_words = m.group(1)
+                    underlined = underlined or bool(re.search(r'\.underlineStyle\s*=|inlinePresentationIntent\s*=\s*\.stronglyEmphasized', body))
+            elif ident:
+                body = attributed_definition(text, ident.group(1))
+                if body and re.search(r'\.link\s*=', body):
+                    link_words = "link"
+                    underlined = underlined or bool(re.search(r'\.underlineStyle\s*=|inlinePresentationIntent\s*=\s*\.stronglyEmphasized', body))
+            if link_words is None or underlined:
+                continue
+            findings.append({
+                "check": "SWIFTUI_INLINE_LINK_COLOR_ONLY", "severity": "VALIDATE",
+                "file": path, "line": src[-1] + 1, "element": link_words,
+                "detail": f"link '{link_words}' is set apart from the text around it by colour only — it has no underline (3:1 against the text is needed)",
+            })
+    return findings
+
+
+# MARK: - Role trait, state trait, button, form label, custom action, pointer cancellation
+#
+# BB40274 / BB40275 / BB40277 / BB40001 / BB40034 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
+# Every finding is anchored at the construct's `.srcLine()` and consumed by SourceRuleFindingsWorkflow.
+#
+#   SWIFTUI_NATIVE_ROLE_MISMATCH     FAIL      BB40274
+#   SWIFTUI_NATIVE_ROLE_OK           PASS      BB40275
+#   SWIFTUI_NATIVE_STATE_OK          PASS      BB40277
+#   SWIFTUI_BUTTON_NOT_INTERACTIVE   VALIDATE  BB40001
+#   SWIFTUI_PLACEHOLDER_ONLY_FIELD   FAIL      BB40034
+#   SWIFTUI_GESTURE_NO_CUSTOM_ACTION FAIL      BB40190
+#   SWIFTUI_GESTURE_CUSTOM_ACTION    PASS      BB40191
+#   SWIFTUI_TOUCH_DOWN_ACTION        FAIL      BB40136
+#   SWIFTUI_TOUCH_UP_ACTION          PASS      BB40137
+
+NATIVE_CONTROL_RE = re.compile(
+    r'^\s*(Button|Toggle|Slider|Stepper|TextField|SecureField|ProgressView|Picker|Link)\s*[\(\{]')
+REMOVE_TRAITS_RE = re.compile(r'\.accessibilityRemoveTraits\s*\(([^)]*)\)')
+ADD_TRAITS_RE = re.compile(r'\.accessibilityAddTraits\s*\(([^)]*)\)')
+NATIVE_OWN_TRAITS = {
+    "Button": (".isButton",), "Toggle": (".isToggle", ".isButton"), "Slider": (".isAdjustable",),
+    "Stepper": (".isAdjustable",), "Link": (".isLink",), "Picker": (".isButton",),
+}
+INTERACTIVE_KINDS = ("Button", "Toggle", "Slider", "Stepper", "Picker", "Link", "TextField", "SecureField")
+NON_ROLE_KINDS_BUTTON_ILLEGAL = ("TextField", "SecureField", "ProgressView", "Slider")
+GESTURE_TRIGGER_RE = re.compile(
+    r'\.(?:gesture|simultaneousGesture|highPriorityGesture)\s*\(|\.onLongPressGesture\b')
+COMPLEX_GESTURE_RE = re.compile(r'\b(?:DragGesture|MagnificationGesture|RotationGesture|LongPressGesture)\b')
+ZERO_DURATION_RE = re.compile(r'minimumDuration\s*:\s*0(?:\.0*)?\s*[,)]')
+ZERO_DISTANCE_RE = re.compile(r'minimumDistance\s*:\s*0(?:\.0*)?\s*[,)]')
+TOUCH_UP_RE = re.compile(r'\.onTapGesture\b|\bTapGesture\s*\(')
+PLACEHOLDER_FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(\s*"([^"]*)"')
+
+
+def _first_src(window):
+    for idx, l in window:
+        if SRC_LINE_CALL_RE.search(l):
+            return idx
+    return None
+
+
+def _chain_before(lines, i, max_back=12):
+    """Modifier lines written directly above line i (a `.x(` continuation chain), joined."""
+    out = []
+    j = i - 1
+    while j >= 0 and i - j <= max_back:
+        st = lines[j].strip()
+        if st.startswith("."):
+            out.append(lines[j])
+            j -= 1
+            continue
+        if st == "" or st.startswith("//"):
+            j -= 1
+            continue
+        break
+    return "\n".join(out)
+
+
+def _labelled_above(lines, i, max_back=8):
+    for j in range(i - 1, max(i - max_back, -1), -1):
+        st = lines[j].strip()
+        if re.match(r'(?:Text|Label)\s*\(', st) or st.startswith("LabeledContent"):
+            return True
+        if st == "}" or NATIVE_CONTROL_RE.match(lines[j]):
+            return False
+    return False
+
+
+def check_swiftui_new_rules(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+
+            m = NATIVE_CONTROL_RE.match(line)
+            if m:
+                kind = m.group(1)
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = modifiers_at_depth_zero(window)
+                    own_q = QUOTED_LABEL_RE.search(line)
+                    own_l = ACCESSIBILITY_LABEL_RE.search("\n".join(l for _, l in window))
+                    name = (own_q.group(1) if own_q else (own_l.group(1) if own_l else ""))
+                    removed = " ".join(REMOVE_TRAITS_RE.findall(chain))
+                    added = " ".join(ADD_TRAITS_RE.findall(chain))
+                    problem = None
+                    for t in NATIVE_OWN_TRAITS.get(kind, ()):
+                        if t in removed:
+                            problem = f"{kind} has its own {t} role trait removed"
+                    if problem is None and kind in INTERACTIVE_KINDS and \
+                            any(t in added for t in (".isStaticText", ".isHeader", ".isImage")):
+                        problem = f"{kind} is marked with a non-interactive role trait"
+                    if problem is None and kind in NON_ROLE_KINDS_BUTTON_ILLEGAL and \
+                            any(t in added for t in (".isButton", ".isLink")):
+                        problem = f"{kind} is marked with a button or link role it does not have"
+                    if problem:
+                        add("SWIFTUI_NATIVE_ROLE_MISMATCH", "FAIL", anchor, name,
+                            f"{problem}, so the trait no longer matches what the control is")
+                    else:
+                        add("SWIFTUI_NATIVE_ROLE_OK", "PASS", anchor, name,
+                            f"{kind} keeps the role trait SwiftUI gives it")
+
+                    if kind in INTERACTIVE_KINDS and (
+                            (kind == "Toggle" and "isOn" in line + (lines[i + 1] if i + 1 < len(lines) else ""))
+                            or re.search(r'\.disabled\s*\(', chain)):
+                        add("SWIFTUI_NATIVE_STATE_OK", "PASS", anchor, name,
+                            f"{kind} state is reported by SwiftUI itself (value or dimmed trait)")
+
+                    if kind == "Button" and re.search(r'\.allowsHitTesting\s*\(\s*false\s*\)', chain):
+                        add("SWIFTUI_BUTTON_NOT_INTERACTIVE", "VALIDATE", anchor, name,
+                            "button ignores touches (.allowsHitTesting(false)) — confirm it is meant to do nothing")
+
+                    if kind == "Button" and re.search(r'\bButton\s*(?:\(|\{)', line) and \
+                            not re.search(r'\.allowsHitTesting\s*\(\s*false', chain):
+                        add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, name,
+                            "button action runs when the touch is released, so it can be cancelled")
+
+                if kind in ("TextField", "SecureField"):
+                    pm = PLACEHOLDER_FIELD_RE.match(line)
+                    window2 = modifier_chain_window(lines, i, max_lines=60)
+                    anchor2 = _first_src(window2)
+                    if pm and pm.group(2) and anchor2 is not None:
+                        chain2 = "\n".join(l for _, l in window2)
+                        if not re.search(r'\.accessibilityLabel\s*\(', chain2) and not _labelled_above(lines, i):
+                            add("SWIFTUI_PLACEHOLDER_ONLY_FIELD", "FAIL", anchor2, pm.group(2),
+                                f"placeholder '{pm.group(2)}' is the only name for this field — no visible label")
+                continue
+
+            if TOUCH_UP_RE.search(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, nearby_label(lines, i),
+                        "tap action runs when the touch is released, so it can be cancelled")
+
+            if GESTURE_TRIGGER_RE.search(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                if anchor is None:
+                    continue
+                chain = "\n".join(l for _, l in window)
+                before = _chain_before(lines, i)
+                whole = before + "\n" + chain
+                name = nearby_label(lines, i)
+                down = False
+                if ".onLongPressGesture" in line and ZERO_DURATION_RE.search(chain):
+                    down = True
+                if "DragGesture" in chain and ZERO_DISTANCE_RE.search(chain):
+                    down = True
+                if down:
+                    add("SWIFTUI_TOUCH_DOWN_ACTION", "FAIL", anchor, name,
+                        "action fires the moment the finger touches down (zero-length press), before it can be cancelled")
+                    continue
+                complex_ = COMPLEX_GESTURE_RE.search(chain) is not None or \
+                    (".onLongPressGesture" in line and not ZERO_DURATION_RE.search(chain))
+                if not complex_:
+                    continue
+                if re.search(r'\.accessibilityAction\s*\(', whole):
+                    add("SWIFTUI_GESTURE_CUSTOM_ACTION", "PASS", anchor, name,
+                        "complex gesture has an .accessibilityAction alternative")
+                else:
+                    add("SWIFTUI_GESTURE_NO_CUSTOM_ACTION", "FAIL", anchor, name,
+                        "complex gesture (drag, pinch, rotate or long press) has no .accessibilityAction alternative")
+    return findings
+
+
+
+# MARK: - Batch 2: error message, non-text contrast, modal, tab control, screen title
+#
+#   SWIFTUI_ERROR_NOT_ANNOUNCED    BB40095  error wording hidden from VoiceOver beside a field
+#   SWIFTUI_FIELD_BORDER_CONTRAST  BB40062  a text field's drawn border under 3:1
+#   SWIFTUI_LOADING_CONTRAST       BB40064  a ProgressView tint under 3:1
+#   SWIFTUI_CONTROL_CONTRAST       BB40060  a Toggle/Slider tint or an icon colour under 3:1
+#   SWIFTUI_MODAL_NO_CONTROLS      BB40244  an .isModal view with nothing to operate
+#   SWIFTUI_MODAL_NO_ESCAPE        BB40115  an .isModal view with no dismiss button or escape action
+#   SWIFTUI_TAB_HIDDEN             BB40036  a TabView marked .accessibilityHidden(true)
+#   SWIFTUI_SCREEN_TITLE           BB40099  a screen that declares .navigationTitle
+#
+# Contrast is judged only for colours written as Color(hex:) or a few system names, against the
+# nearest .background colour on the same view, else white. Anything unmeasurable is left alone.
+
+ERROR_WORDING_RE = re.compile(r'\b(error|invalid|required|must|cannot|failed|incorrect)\b', re.IGNORECASE)
+TEXT_CALL_RE = re.compile(r'^\s*Text\s*\(\s*"([^"]*)"')
+TEXT_VAR_RE = re.compile(r'^\s*Text\s*\(\s*([A-Za-z_]\w*)\s*\)')
+
+
+def error_wording_of(line, text):
+    """The error wording a `Text(...)` line shows, or None. A literal is its own wording; a
+    variable counts as an error only when it starts out holding error wording
+    (`@State var emailError = "Invalid email"`), so a field that starts valid has no error."""
+    tm = TEXT_CALL_RE.match(line)
+    if tm:
+        return tm.group(1) if ERROR_WORDING_RE.search(tm.group(1)) else None
+    vm = TEXT_VAR_RE.match(line)
+    if vm:
+        init = re.search(r'\bvar\s+' + re.escape(vm.group(1)) + r'\s*(?::\s*String)?\s*=\s*"([^"]*)"', text)
+        if init and ERROR_WORDING_RE.search(init.group(1)):
+            return init.group(1)
+    return None
+
+
+def error_is_announced(line, text):
+    """Whether the error variable on a `Text(var)` line is spoken by an announcement."""
+    vm = TEXT_VAR_RE.match(line)
+    if not vm:
+        return False
+    name = re.escape(vm.group(1))
+    return bool(re.search(r'(?:\b\w*[Aa]nnounce\w*|UIAccessibility\.post)\s*\([^)]*\b' + name + r'\b', text))
+FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(')
+PROGRESS_RE = re.compile(r'^\s*ProgressView\b')
+TINT_CONTROL_RE = re.compile(r'^\s*(Toggle|Slider)\s*[\(\{]')
+ICON_RE = re.compile(r'^\s*Image\s*\(\s*systemName\s*:')
+TAB_RE = re.compile(r'^\s*TabView\b')
+MODAL_TRAIT_RE = re.compile(r'\.accessibilityAddTraits\s*\([^)]*\.isModal')
+MODAL_CONTAINER_RE = re.compile(
+    r'^\s*(?:VStack|HStack|ZStack|Group|Form|List|ScrollView|NavigationStack|Section)\b')
+OPERABLE_RE = re.compile(r'\b(?:Button|Toggle|TextField|SecureField|Slider|Stepper|Picker|Link)\s*[\(\{]')
+DISMISS_WORDS_RE = re.compile(r'\b(?:dismiss|cancel|close|done|back)\b', re.IGNORECASE)
+NAV_TITLE_RE = re.compile(r'\.navigationTitle\s*\(\s*(?:Text\s*\(\s*)?(?:"([^"]*)"|([A-Za-z_][\w.]*))')
+
+
+def _call_color(chain, call):
+    """The first measurable colour inside `.call(...)`, or None."""
+    at = chain.find(call + "(")
+    if at < 0:
+        return None
+    body = balanced_call_body(chain, at + len(call))
+    return first_measurable_color(body) if body else None
+
+
+def _surface_color(chain):
+    bg_match = re.search(r'\.background\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)', chain)
+    if bg_match:
+        bg = first_measurable_color(bg_match.group(1))
+        if bg:
+            return bg
+    return (255, 255, 255)
+
+
+def check_swiftui_batch2_rules(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        titled = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+
+            # Screen title — once per file.
+            nt = NAV_TITLE_RE.search(line)
+            if nt and not titled and ((nt.group(1) or "").strip() or nt.group(2)):
+                titled = True
+                add("SWIFTUI_SCREEN_TITLE", "PASS", i, nt.group(1) or nt.group(2),
+                    "the screen declares a title with .navigationTitle")
+
+            # Error wording hidden from VoiceOver, beside a field.
+            wording = error_wording_of(line, text)
+            if wording is not None and not error_is_announced(line, text):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
+                                                    modifiers_at_depth_zero(window)):
+                    near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
+                    after = "\n".join(lines[i + 1:i + 12])
+                    if re.search(r'\b(?:TextField|SecureField)\s*\(', near + "\n" + after):
+                        add("SWIFTUI_ERROR_NOT_ANNOUNCED", "FAIL", anchor, wording,
+                            "error message is marked .accessibilityHidden(true), so a screen-reader user is never told what went wrong")
+
+            # Text field border contrast.
+            if FIELD_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = "\n".join(l for _, l in window)
+                    border = _call_color(chain, ".border")
+                    if border is None:
+                        ov = chain.find(".overlay(")
+                        if ov >= 0:
+                            body = balanced_call_body(chain, ov + len(".overlay"))
+                            if body and ".stroke(" in body:
+                                st = balanced_call_body(body, body.find(".stroke(") + len(".stroke"))
+                                border = first_measurable_color(st) if st else None
+                    if border is not None:
+                        ratio = contrast_ratio_rgb(border, _surface_color(chain))
+                        if ratio < 3.0:
+                            add("SWIFTUI_FIELD_BORDER_CONTRAST", "FAIL", anchor, source_label(chain),
+                                f"field border contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+
+            # Loading indicator contrast.
+            if PROGRESS_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = "\n".join(l for _, l in window)
+                    tint = _call_color(chain, ".tint")
+                    if tint is not None:
+                        ratio = contrast_ratio_rgb(tint, _surface_color(chain))
+                        if ratio < 3.0:
+                            add("SWIFTUI_LOADING_CONTRAST", "FAIL", anchor, source_label(chain),
+                                f"loading indicator contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+
+            # Other non-text controls: switch / slider tint, icon colour.
+            if TINT_CONTROL_RE.match(line) or ICON_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = "\n".join(l for _, l in window)
+                    colour = _call_color(chain, ".tint")
+                    if colour is None:
+                        colour = _call_color(chain, ".foregroundColor") or _call_color(chain, ".foregroundStyle")
+                    if colour is not None:
+                        ratio = contrast_ratio_rgb(colour, _surface_color(chain))
+                        if ratio < 3.0:
+                            add("SWIFTUI_CONTROL_CONTRAST", "FAIL", anchor, source_label(chain),
+                                f"control colour contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+
+            # Tab control hidden from VoiceOver.
+            if TAB_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=120)
+                anchor = _first_src(window)
+                if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
+                                                    modifiers_at_depth_zero(window)):
+                    add("SWIFTUI_TAB_HIDDEN", "VALIDATE", anchor, "TabView",
+                        "tab control is marked .accessibilityHidden(true) — confirm a screen-reader user can switch tabs another way")
+
+            # Modals: a view carrying .isModal.
+            if MODAL_CONTAINER_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=120)
+                chain0 = modifiers_at_depth_zero(window)
+                anchor = _first_src(window)
+                if anchor is None or not MODAL_TRAIT_RE.search(chain0):
+                    continue
+                body = "\n".join(l for _, l in window)
+                name = source_label(body)
+                if not OPERABLE_RE.search(body):
+                    add("SWIFTUI_MODAL_NO_CONTROLS", "FAIL", anchor, name,
+                        "dialog has no control a keyboard or switch user can operate")
+                has_escape = re.search(r'\.accessibilityAction\s*\(\s*\.escape', body) is not None
+                has_dismiss = False
+                for idx, l in window:
+                    if re.match(r'\s*Button\s*[\(\{]', l):
+                        btn = "\n".join(x for _, x in modifier_chain_window(lines, idx, max_lines=12))
+                        if DISMISS_WORDS_RE.search(btn):
+                            has_dismiss = True
+                if not (has_escape or has_dismiss):
+                    add("SWIFTUI_MODAL_NO_ESCAPE", "FAIL", anchor, name,
+                        "dialog has no dismiss button and no escape action, so a screen-reader user cannot leave it")
+    return findings
+
+
+# MARK: - Batch 3: gesture-only control, autocomplete, modal close, focus order
+#
+#   SWIFTUI_GESTURE_ONLY_NO_ACTION       FAIL      BB40071  tap-driven view, declared a button, no .accessibilityAction
+#   SWIFTUI_GESTURE_ONLY_ACTION          PASS      BB40072  the same, with an .accessibilityAction
+#   SWIFTUI_LINK_NOT_KEYBOARD_OPERABLE   FAIL      BB41067  a tap-driven .isLink view a keyboard cannot reach or press
+#   SWIFTUI_CONTROL_NOT_FOCUSABLE        FAIL      BB41036  a Toggle/Slider/Stepper switched off with .focusable(false)
+#   SWIFTUI_AUTOCOMPLETE_MISSING         FAIL      BB40091  a personal-data field with no .textContentType
+#   SWIFTUI_AUTOCOMPLETE_SPECIFIED       PASS      BB40092  a field that declares .textContentType
+#   SWIFTUI_MODAL_DISMISSIBLE            PASS      BB40114  an .isModal view with a dismiss button or escape action
+#   SWIFTUI_FOCUS_ORDER_CHANGED          VALIDATE  BB40053  .accessibilitySortPriority puts a control ahead of one above it
+#                                                  also: .onChange(of: <focus state>) that reassigns that focus state
+#   SWIFTUI_FOCUS_ORDER_OK               PASS      BB40054  .accessibilitySortPriority keeps the layout order
+#
+# BB40107 (a change of language in one text) is read from the accessibility tree at run time,
+# not from the source.
+
+KB_FOCUS_CONTROL_RE = re.compile(
+    r'^\s*(?:Toggle|Slider|Stepper|Picker|DatePicker|ColorPicker|TextField|SecureField)\s*\(')
+TAP_HOST_RE = re.compile(r'\.onTapGesture\b|\.gesture\s*\(\s*TapGesture\b')
+SORT_PRIORITY_RE = re.compile(r'\.accessibilitySortPriority\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)')
+PURPOSE_KEYWORDS = (
+    ("an email address", ("email", "e-mail")),
+    ("a phone number", ("phone", "mobile number", "telephone")),
+    ("a password", ("password", "passcode")),
+    ("a name", ("full name", "first name", "last name", "surname", "your name", "username", "user name")),
+    ("an address", ("street", "address", "city", "postal", "postcode", "zip")),
+    ("a birth date", ("birthday", "date of birth", "birth date")),
+    ("a payment card", ("card number", "credit card")),
+)
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _field_purpose(kind, line, chain):
+    """What a text field collects, when its type, keyboard or wording says so."""
+    if kind == "SecureField":
+        return "a password"
+    if re.search(r'\.keyboardType\s*\(\s*\.emailAddress', chain):
+        return "an email address"
+    if re.search(r'\.keyboardType\s*\(\s*\.(?:phonePad|namePhonePad)', chain):
+        return "a phone number"
+    words = " ".join(re.findall(r'"([^"]*)"', line) +
+                     re.findall(r'\.accessibilityLabel\s*\(\s*"([^"]*)"', chain)).lower()
+    for purpose, keys in PURPOSE_KEYWORDS:
+        if any(k in words for k in keys):
+            return purpose
+    return None
+
+
+def check_swiftui_batch3_rules(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        sorted_controls = []
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+
+            # A view that only a tap drives, declared a button.
+            if TAP_HOST_RE.search(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    whole = _chain_before(lines, i) + "\n" + "\n".join(l for _, l in window)
+                    if COMPLEX_GESTURE_RE.search(whole) is None and re.search(r'\.accessibilityAddTraits\s*\([^)]*\.isButton', whole):
+                        name = nearby_label(lines, i)
+                        if re.search(r'\.accessibilityAction\s*[\(\{]', whole):
+                            add("SWIFTUI_GESTURE_ONLY_ACTION", "PASS", anchor, name,
+                                "tap-driven view also exposes an .accessibilityAction, so it can be activated without a touch")
+                        else:
+                            add("SWIFTUI_GESTURE_ONLY_NO_ACTION", "FAIL", anchor, name,
+                                "view is driven only by .onTapGesture and has no .accessibilityAction, so it cannot be activated without a touch")
+
+            # A link built from a tap gesture. A `Link` is focusable and keyboard-operable by
+            # itself; this one is only as reachable as its own modifiers make it.
+            if TAP_HOST_RE.search(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    whole = _chain_before(lines, i) + "\n" + "\n".join(l for _, l in window)
+                    if re.search(r'\.accessibilityAddTraits\s*\([^)]*\.isLink', whole):
+                        # `.focusable(false)` and `.accessibilityRespondsToUserInteraction(false)`
+                        # take the view out of keyboard focus; they are not "focusable".
+                        opted_out = re.search(r'\.focusable\s*\(\s*false\s*\)|\.accessibilityRespondsToUserInteraction\s*\(\s*false\s*\)', whole)
+                        focusable = re.search(r'\.focusable\s*\(', whole) and not opted_out
+                        operable = re.search(r'\.onKeyPress\s*\(|\.accessibilityAction\s*[\(\{]', whole)
+                        if not (focusable and operable):
+                            why = ("it cannot receive keyboard focus (no .focusable())" if not focusable
+                                   else "it takes focus, but a keyboard press has no .onKeyPress or .accessibilityAction to trigger")
+                            add("SWIFTUI_LINK_NOT_KEYBOARD_OPERABLE", "FAIL", anchor, nearby_label(lines, i),
+                                "link is driven only by .onTapGesture — " + why)
+
+            # A control that has been taken out of the keyboard focus order (BB40066). Read from
+            # the control's own modifiers at depth zero, so a child's .focusable(false) inside a
+            # closure is not taken for the control's. A disabled control is skipped: being
+            # passed over by Tab is what disabled means.
+            if KB_FOCUS_CONTROL_RE.match(line) or ADJUSTABLE_ACTION_RE.search(line):
+                if ADJUSTABLE_ACTION_RE.search(line):
+                    window = modifier_chain_window(lines, i, max_lines=40)
+                    chain0 = _chain_before(lines, i) + "\n" + modifiers_at_depth_zero(window)
+                    anchor = _src_in(window)
+                else:
+                    window = modifier_chain_window(lines, i, max_lines=40)
+                    chain0 = modifiers_at_depth_zero(window)
+                    anchor = _src_in(window)
+                if anchor is not None and re.search(r'\.focusable\s*\(\s*false\s*\)', chain0) \
+                        and not re.search(r'\.disabled\s*\(\s*true\s*\)', chain0):
+                    add("SWIFTUI_CONTROL_NOT_FOCUSABLE", "FAIL", anchor, source_label(lines[i] + "\n" + "\n".join(l for _, l in window)) or nearby_label(lines, i),
+                        "control is switched off with .focusable(false), so Tab and Full Keyboard Access skip it")
+
+            # Input purpose of a text field.
+            fm = FIELD_RE.match(line)
+            if fm:
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = "\n".join(l for _, l in window)
+                    kind = fm.group(1)
+                    name = source_label(chain)
+                    if re.search(r'\.textContentType\s*\(', chain):
+                        add("SWIFTUI_AUTOCOMPLETE_SPECIFIED", "PASS", anchor, name,
+                            "field declares its purpose with .textContentType")
+                    else:
+                        purpose = _field_purpose(kind, line, chain)
+                        if purpose:
+                            add("SWIFTUI_AUTOCOMPLETE_MISSING", "FAIL", anchor, name,
+                                f"field collects {purpose} but has no .textContentType")
+
+            # A modal that can be closed.
+            if MODAL_CONTAINER_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=120)
+                anchor = _first_src(window)
+                if anchor is not None and MODAL_TRAIT_RE.search(modifiers_at_depth_zero(window)):
+                    body = "\n".join(l for _, l in window)
+                    has_escape = re.search(r'\.accessibilityAction\s*\(\s*\.escape', body) is not None
+                    has_dismiss = False
+                    for idx, l in window:
+                        if re.match(r'\s*Button\s*[\(\{]', l):
+                            btn = "\n".join(x for _, x in modifier_chain_window(lines, idx, max_lines=12))
+                            if DISMISS_WORDS_RE.search(btn):
+                                has_dismiss = True
+                    if has_escape or has_dismiss:
+                        add("SWIFTUI_MODAL_DISMISSIBLE", "PASS", anchor, source_label(body),
+                            "dialog has a dismiss button or an escape action, so it can be closed without a touch")
+
+            # A control whose focus position the app set with a sort priority.
+            cm = NATIVE_CONTROL_RE.match(line)
+            if cm and cm.group(1) in INTERACTIVE_KINDS:
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window)
+                pm = SORT_PRIORITY_RE.search(modifiers_at_depth_zero(window))
+                if anchor is not None and pm:
+                    sorted_controls.append({"line": i, "indent": _indent(line), "anchor": anchor,
+                                            "priority": float(pm.group(1)),
+                                            "name": source_label("\n".join(l for _, l in window)) or cm.group(1)})
+
+        # Controls in one container: same indent, nothing shallower between them. Source order
+        # is layout order, and a higher priority is focused first.
+        groups = []
+        for c in sorted_controls:
+            if groups:
+                last = groups[-1][-1]
+                between = [l for l in lines[last["line"] + 1:c["line"]] if l.strip()]
+                if c["indent"] == last["indent"] and all(_indent(l) >= c["indent"] for l in between):
+                    groups[-1].append(c)
+                    continue
+            groups.append([c])
+        for group in groups:
+            if len(group) < 2:
+                continue
+            overtaken = next((a for n, a in enumerate(group)
+                              if any(b["priority"] > a["priority"] for b in group[n + 1:])), None)
+            if overtaken is not None:
+                add("SWIFTUI_FOCUS_ORDER_CHANGED", "VALIDATE", overtaken["anchor"], overtaken["name"],
+                    "an .accessibilitySortPriority makes a control below this one get focus first")
+            else:
+                add("SWIFTUI_FOCUS_ORDER_OK", "PASS", group[0]["anchor"], group[0]["name"],
+                    f"the {len(group)} controls with an .accessibilitySortPriority are focused in layout order")
+
+    return findings
+
+
+# MARK: - Batch 4: map text alternative, adjustable value, error suggestion
+#
+#   SWIFTUI_MAP_NO_LABEL          FAIL  BB40140  a Map with no .accessibilityLabel, or an empty one
+#   SWIFTUI_MAP_LABELLED          PASS  BB40141  a Map with a non-empty .accessibilityLabel
+#   SWIFTUI_ADJUSTABLE_NO_VALUE   FAIL  BB40278  a Slider whose .accessibilityValue was blanked, or a
+#                                                custom view with .accessibilityAdjustableAction and
+#                                                no (or an empty) .accessibilityValue
+#   SWIFTUI_ADJUSTABLE_VALUE      PASS  BB40279  a Slider left to the system's value or given one, or a
+#                                                custom adjustable view with a non-empty value
+#   SWIFTUI_ERROR_SUGGESTION      PASS  BB40097  error wording beside a field, reachable by VoiceOver,
+#                                                that also says how to fix it
+#
+# A SwiftUI Map is backed by an MKMapView that never receives the SwiftUI label, and a SwiftUI
+# Slider is not a UISlider, so these are read from the source like the other SwiftUI rules.
+# A Stepper is not adjustable (VoiceOver gives it increment / decrement buttons), so it is not
+# judged. Suggestion words match ErrorIdentificationWorkflow's list, as whole words.
+
+MAP_RE = re.compile(r'^\s*Map\s*[\(\{]')
+SLIDER_RE = re.compile(r'^\s*Slider\s*\(')
+ADJUSTABLE_ACTION_RE = re.compile(r'\.accessibilityAdjustableAction\s*[\(\{]')
+EMPTY_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"\s*"\s*\)')
+EMPTY_VALUE_RE = re.compile(r'\.accessibilityValue\s*\(\s*(?:Text\s*\(\s*)?"\s*"\s*\)')
+SUGGESTION_RE = re.compile(r'\b(?:please|try|enter|use|check|verify|make sure|ensure)\b', re.IGNORECASE)
+HIDDEN_TRUE_RE = re.compile(r'\.accessibilityHidden\s*\(\s*true\s*\)')
+
+
+def _src_in(window):
+    """The `.srcLine()` line of a chain, searched from its end so a child view's tag inside
+    a closure is not taken for the construct's own."""
+    for idx, l in reversed(window):
+        if SRC_LINE_CALL_RE.search(l):
+            return idx
+    return None
+
+
+def check_swiftui_batch4_rules(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+        judged_adjustable = set()
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+
+            # Map text alternative.
+            if MAP_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _src_in(window)
+                if anchor is None:
+                    continue
+                chain0 = modifiers_at_depth_zero(window)
+                if HIDDEN_TRUE_RE.search(chain0):
+                    continue  # hidden from VoiceOver — the hidden-content rules' finding
+                raw = "\n".join(l for _, l in window)
+                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(raw):
+                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, source_label(raw) or "Map",
+                        "map has an .accessibilityLabel describing what it shows")
+                else:
+                    add("SWIFTUI_MAP_NO_LABEL", "FAIL", anchor, "Map",
+                        "map has no .accessibilityLabel (or an empty one), so VoiceOver users are not told what it shows")
+
+            # Native slider: the system supplies its value unless the app blanks it.
+            if SLIDER_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _src_in(window)
+                if anchor is None or anchor in judged_adjustable:
+                    continue
+                chain0 = modifiers_at_depth_zero(window)
+                if HIDDEN_TRUE_RE.search(chain0):
+                    continue
+                judged_adjustable.add(anchor)
+                raw = "\n".join(l for _, l in window)
+                name = source_label(raw) or "Slider"
+                if EMPTY_VALUE_RE.search(raw):
+                    add("SWIFTUI_ADJUSTABLE_NO_VALUE", "FAIL", anchor, name,
+                        "slider's .accessibilityValue is set to an empty string, replacing the system value with silence")
+                elif re.search(r'\.accessibilityValue\s*\(', raw):
+                    add("SWIFTUI_ADJUSTABLE_VALUE", "PASS", anchor, name,
+                        "slider exposes the value the app gives it with .accessibilityValue")
+                else:
+                    add("SWIFTUI_ADJUSTABLE_VALUE", "PASS", anchor, name,
+                        "slider's current value is supplied by the system")
+
+            # Custom adjustable view.
+            if ADJUSTABLE_ACTION_RE.search(line):
+                before = _chain_before(lines, i)
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _src_in(window)
+                if anchor is None:
+                    anchor = next((i - k for k in range(1, 13)
+                                   if i - k >= 0 and SRC_LINE_CALL_RE.search(lines[i - k])
+                                   and lines[i - k] in before), None)
+                if anchor is None or anchor in judged_adjustable:
+                    continue
+                whole = before + "\n" + "\n".join(l for _, l in window)
+                if HIDDEN_TRUE_RE.search(whole):
+                    continue
+                judged_adjustable.add(anchor)
+                labels = re.findall(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"([^"]*)"', whole)
+                name = labels[0] if labels else nearby_label(lines, i)
+                if re.search(r'\.accessibilityValue\s*\(', whole) and not EMPTY_VALUE_RE.search(whole):
+                    add("SWIFTUI_ADJUSTABLE_VALUE", "PASS", anchor, name,
+                        "adjustable view exposes its current value with .accessibilityValue")
+                else:
+                    add("SWIFTUI_ADJUSTABLE_NO_VALUE", "FAIL", anchor, name,
+                        "view has .accessibilityAdjustableAction but no .accessibilityValue, so VoiceOver offers swipe up/down and never says the current value")
+
+            # Error message that suggests a fix.
+            tm = TEXT_CALL_RE.match(line)
+            if tm and ERROR_WORDING_RE.search(tm.group(1)) and SUGGESTION_RE.search(tm.group(1)):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is None or HIDDEN_TRUE_RE.search(modifiers_at_depth_zero(window)):
+                    continue  # a hidden error is BB40095's
+                near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
+                after = "\n".join(lines[i + 1:i + 12])
+                if re.search(r'\b(?:TextField|SecureField)\s*\(', near + "\n" + after):
+                    add("SWIFTUI_ERROR_SUGGESTION", "PASS", anchor, tm.group(1),
+                        "error message is read by VoiceOver and tells the user how to fix the error")
+    return findings
+
+
+def check_swiftui_focus_redirect(files):
+    """SWIFTUI_FOCUS_ORDER_CHANGED (BB40053) for focus moved by code."""
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        # Focus moved by code: an `.onChange(of: <focus state>)` that assigns the same focus state
+        # sends focus somewhere other than where the user took it, so the order the user gets is the
+        # code's, not the layout's. One finding per focus state, on its first src-tagged control.
+        focus_vars = re.findall(r'@(?:Accessibility)?FocusState\b[^\n]*?\bvar\s+(\w+)', text)
+        for var in focus_vars:
+            redirected = False
+            for i, line in enumerate(lines):
+                if re.search(r'\.onChange\s*\(\s*of\s*:\s*' + var + r'\b', line):
+                    depth, body = 0, []
+                    for later in lines[i:]:
+                        body.append(later)
+                        depth += later.count("{") - later.count("}")
+                        if depth <= 0 and len(body) > 1:
+                            break
+                    if re.search(r'\b' + var + r'\s*=[^=]', "\n".join(body[1:])):
+                        redirected = True
+                    break
+            if not redirected:
+                continue
+            for i, line in enumerate(lines):
+                if re.search(r'\.(?:focused|accessibilityFocused)\s*\(\s*\$' + var + r'\b', line):
+                    window = modifier_chain_window(lines, i, max_lines=20)
+                    anchor = _first_src(window)
+                    if anchor is not None:
+                        add("SWIFTUI_FOCUS_ORDER_CHANGED", "VALIDATE", anchor,
+                            source_label("\n".join(l for _, l in window)) or var,
+                            f"an .onChange of the focus state '{var}' moves focus to another control, so the focus order does not follow the layout")
+                        break
+    return findings
+
+# MARK: - Batch 5: modal pass rules, loading-indicator pass, live region
+#
+#   SWIFTUI_MODAL_ACCESSIBLE     PASS  BB40116  an .isModal view with a dismiss button or escape action
+#   SWIFTUI_MODAL_KEYBOARD       PASS  BB40245  an .isModal view holding a control a keyboard can reach
+#   SWIFTUI_LOADING_CONTRAST_OK  PASS  BB40065  a ProgressView tint at 3:1 or better
+#   SWIFTUI_LIVE_REGION_MISSING  FAIL  BB40103  a status Text with no .updatesFrequently trait
+#   SWIFTUI_LIVE_REGION          PASS  BB40104  a status Text carrying .updatesFrequently
+#
+# The Fail sides of the first three are SWIFTUI_MODAL_NO_ESCAPE, SWIFTUI_MODAL_NO_CONTROLS and
+# SWIFTUI_LOADING_CONTRAST above. A status Text is a short line of status wording — loading,
+# saved, updated, failed, error, complete — that is not a heading, link or button, and not
+# hidden from VoiceOver. A file that posts an announcement is left without a Fail: the message
+# may be spoken by that post, which a source reader cannot match to one Text.
+
+STATUS_WORDS_RE = re.compile(r'\b(?:loading|errors?|success|successful|successfully|saved|updated|failed|complete|completed)\b',
+                             re.IGNORECASE)
+MAX_STATUS_WORDS = 7
+ANNOUNCE_POST_RE = re.compile(r'AccessibilityNotification\.Announcement\s*\(|UIAccessibility\.post\s*\(\s*notification\s*:\s*\.announcement')
+
+
+def _is_status_text(text):
+    words = text.split()
+    return 0 < len(words) <= MAX_STATUS_WORDS and STATUS_WORDS_RE.search(text) is not None
+
+
+def _status_wording_of(line, text):
+    """The status wording a `Text(...)` line shows, or None. A variable counts only when it
+    starts out holding status wording (`@State var status = "Saved"`)."""
+    tm = TEXT_CALL_RE.match(line)
+    if tm:
+        return tm.group(1) if _is_status_text(tm.group(1)) else None
+    vm = TEXT_VAR_RE.match(line)
+    if vm:
+        init = re.search(r'\bvar\s+' + re.escape(vm.group(1)) + r'\s*(?::\s*String)?\s*=\s*"([^"]*)"', text)
+        if init and _is_status_text(init.group(1)):
+            return init.group(1)
+    return None
+
+
+def check_swiftui_batch5_rules(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+        announces = ANNOUNCE_POST_RE.search(text) is not None
+
+        def add(check, severity, anchor, element, detail):
+            key = (check, anchor)
+            if key in seen:
+                return
+            seen.add(key)
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+
+            # A modal: the passing side of the escape and keyboard rules.
+            if MODAL_CONTAINER_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=120)
+                anchor = _first_src(window)
+                if anchor is not None and MODAL_TRAIT_RE.search(modifiers_at_depth_zero(window)):
+                    body = "\n".join(l for _, l in window)
+                    name = source_label(body)
+                    if OPERABLE_RE.search(body):
+                        add("SWIFTUI_MODAL_KEYBOARD", "PASS", anchor, name,
+                            "dialog holds a control a keyboard or switch user can operate")
+                    has_escape = re.search(r'\.accessibilityAction\s*\(\s*\.escape', body) is not None
+                    has_dismiss = False
+                    for idx, l in window:
+                        if re.match(r'\s*Button\s*[\(\{]', l):
+                            btn = "\n".join(x for _, x in modifier_chain_window(lines, idx, max_lines=12))
+                            if DISMISS_WORDS_RE.search(btn):
+                                has_dismiss = True
+                    if has_escape or has_dismiss:
+                        add("SWIFTUI_MODAL_ACCESSIBLE", "PASS", anchor, name,
+                            "dialog has a dismiss button or an escape action, so a screen-reader user can leave it")
+
+            # A loading indicator drawn clearly.
+            if PROGRESS_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=40)
+                anchor = _first_src(window)
+                if anchor is not None:
+                    chain = "\n".join(l for _, l in window)
+                    tint = _call_color(chain, ".tint")
+                    if tint is not None:
+                        ratio = contrast_ratio_rgb(tint, _surface_color(chain))
+                        if ratio >= 3.0:
+                            add("SWIFTUI_LOADING_CONTRAST_OK", "PASS", anchor, source_label(chain),
+                                f"loading indicator contrast ratio {ratio:.2f}:1 meets the 3:1 minimum")
+
+            # A status message and whether it is a live region.
+            wording = _status_wording_of(line, text)
+            if wording is not None:
+                window = modifier_chain_window(lines, i, max_lines=20)
+                anchor = _first_src(window)
+                if anchor is None:
+                    continue
+                chain = modifiers_at_depth_zero(window)
+                if re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)', chain):
+                    continue
+                if re.search(r'\.accessibilityAddTraits\s*\([^)]*\.(?:isHeader|isButton|isLink)', chain):
+                    continue
+                if re.search(r'\.accessibilityAddTraits\s*\([^)]*\.updatesFrequently', chain):
+                    add("SWIFTUI_LIVE_REGION", "PASS", anchor, wording,
+                        "status message carries .updatesFrequently, so VoiceOver announces it without focus")
+                elif not announces:
+                    add("SWIFTUI_LIVE_REGION_MISSING", "FAIL", anchor, wording,
+                        "status message has no .updatesFrequently trait and nothing posts an announcement, so VoiceOver does not speak it unless focus moves to it")
+    return findings
+
+
+
+def main():
+    args = sys.argv[1:]
+    emit_json = "--json" in args
+    paths = [a for a in args if a != "--json"]
+    if not paths:
+        print("Usage: source_role_linter.py [--json] <directory-or-file> [...]")
+        sys.exit(1)
+
+    files = find_swift_files(paths)
+    state_defects = (
+        check_possible_inverted_value(files)
+        + check_stale_value_on_toggled_control(files)
+        + check_state_not_updated_on_interaction(files)
+        + check_state_without_value(files)
+        + check_selection_state(files)
+        + check_disabled_state(files)
+        + check_busy_state(files)
+        + check_text_validation_state(files)
+        + check_uikit_state_without_value(files)
+        + check_uikit_state_not_updated_on_interaction(files)
+        + check_uikit_possible_inverted_value(files)
+        + check_uikit_native_switch_state(files)
+        + check_uikit_selection_state(files)
+        + check_uikit_disabled_state_incorrect(files)
+        + check_uikit_adjustable_state(files)
+        + check_uikit_native_control_state(files)
+        + check_uikit_native_toggle_button_state(files)
+    )
+    # Every correctly-wired control gets a manual-confirmation row, except where one of the
+    # defect checks above already has something to say about that same element.
+    state_verifies = resolve_state_verify_findings(
+        state_defects,
+        check_state_update_verify(files) + check_uikit_state_update_verify(files),
+    )
+    findings = (
+        check_tap_without_role(files)
+        + check_role_without_action(files)
+        + check_drag_without_adjustable(files)
+        + check_headerless_sections(files)
+        + check_swiftui_text_resize(files)
+        + check_swiftui_text_clipping(files)
+        + check_swiftui_hidden_from_screen_reader(files)
+        + check_focus_ring_contrast(files)
+        + check_swiftui_inline_link_colour(files)
+        + check_swiftui_new_rules(files)
+        + check_swiftui_batch2_rules(files)
+        + check_swiftui_batch3_rules(files)
+        + check_swiftui_batch4_rules(files)
+        + check_swiftui_batch5_rules(files)
+        + check_swiftui_focus_redirect(files)
+        + state_defects
+        + state_verifies
+    )
+    findings.sort(key=lambda f: (str(f["file"]), f["line"]))
+
+    if emit_json:
+        # basename + line together are the same identity the runtime side's
+        # own .srcLine() tag carries ("src:<basename>:<line>"), so a Swift
+        # reader can match a finding to a live-scanned element with a plain
+        # string comparison — no path normalization or fuzzy matching needed.
+        serializable = [
+            {
+                "check": f["check"],
+                "severity": f["severity"],
+                "file": str(f["file"]),
+                "basename": Path(f["file"]).name,
+                "line": f["line"],
+                "element": f.get("element", ""),
+                "hasRealAction": f.get("hasRealAction", False),
+                "detail": f["detail"],
+            }
+            for f in findings
+        ]
+        print(json.dumps(serializable, indent=2))
+        return
+
+    if not findings:
+        print("No issues found.")
+        return
+
+    for f in findings:
+        print(f"[{f['severity']}] {f['check']}")
+        print(f"  {f['file']}:{f['line']}")
+        print(f"  {f['detail']}")
+        print()
+    print(f"Total: {len(findings)} finding(s)")
+
+
+if __name__ == "__main__":
+    main()
