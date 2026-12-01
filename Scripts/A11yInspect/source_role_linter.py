@@ -4566,11 +4566,26 @@ def main():
         # own .srcLine() tag carries ("src:<basename>:<line>"), so a Swift
         # reader can match a finding to a live-scanned element with a plain
         # string comparison — no path normalization or fuzzy matching needed.
+        # "file" is written relative to the folder that was scanned, never as an absolute
+        # path: the JSON is committed to the app's repo, and an absolute path would change
+        # it on every teammate's machine although no finding did.
+        roots = [Path(p).resolve() for p in paths]
+        roots = [r if r.is_dir() else r.parent for r in roots]
+
+        def relative_file(file):
+            resolved = Path(file).resolve()
+            for root in roots:
+                try:
+                    return resolved.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+            return resolved.name
+
         serializable = [
             {
                 "check": f["check"],
                 "severity": f["severity"],
-                "file": str(f["file"]),
+                "file": relative_file(f["file"]),
                 "basename": Path(f["file"]).name,
                 "line": f["line"],
                 "element": f.get("element", ""),
