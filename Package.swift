@@ -19,13 +19,13 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "A11yInspect_Accessibility_Framework",
-            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.2.10/A11yInspect_Accessibility_Framework.xcframework.zip",
-            checksum: "f006d3035f5a008dd2d8061f3f8373a437de6d42edd345dbf20bc6df748fd6b7"
+            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.3.1/A11yInspect_Accessibility_Framework.xcframework.zip",
+            checksum: "73f9bd905c068d8713250c9ff31202c1a322d0841dc96e0dd9368043d578469b"
         ),
         .binaryTarget(
             name: "A11yInspectTestCases",
-            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.2.10/A11yInspectTestCases.xcframework.zip",
-            checksum: "84bad2442c81ca4a9f393f80402764e18bd69f6263b183b137d3119758b13ccc"
+            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.3.1/A11yInspectTestCases.xcframework.zip",
+            checksum: "5120dcb8cd1284e6c3031e521d75dff662c297eb9dc46f0c84c31f7d1ce04d0c"
         )
     ]
 )
