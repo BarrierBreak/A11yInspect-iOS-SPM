@@ -221,6 +221,9 @@ def index_file(path):
     # are attributed to the helper, not to the screen that encloses it.
     type_stack = []
     depth = 0
+    # First declaration line of each type in this file, and the literals written in it.
+    decl_lines = {}
+    names_by_type = {}
 
     for number, raw in enumerate(lines, start=1):
         line = strip_comments(raw)
@@ -232,11 +235,13 @@ def index_file(path):
         decl = TYPE_DECL_RE.match(line)
         if decl:
             type_stack.append((decl.group(2), depth))
+            decl_lines.setdefault(decl.group(2), number)
             depth += brace_delta(line)
             continue
 
         if type_stack:
             current = type_stack[-1][0]
+            names_by_type.setdefault(current, []).extend(literal_names(line, number))
             property_decl = PROPERTY_DECL_RE.match(line)
             property_name = property_decl.group(1) if property_decl else None
             seen_on_line = set()
@@ -245,7 +250,10 @@ def index_file(path):
                 if name in seen_on_line or not is_indexable(name):
                     continue
                 seen_on_line.add(name)
-                entry = results.setdefault(current, {"type": current, "file": basename, "elements": []})
+                entry = results.setdefault(current, {
+                    "type": current, "file": basename,
+                    "line": decl_lines.get(current, 0), "elements": [],
+                })
                 entry["elements"].append({
                     "line": number,
                     "kind": name,
@@ -290,8 +298,32 @@ def index_file(path):
             kind = element["kind"]
             element["ordinal"] = counters.get(kind, 0)
             counters[kind] = element["ordinal"] + 1
+        # Every literal written in the type, with its line. Not declarations: the framework
+        # uses them only to print a line for a finding the declarations cannot place — a
+        # label built by a helper (`makeLabel("Welcome")`) or named by a modifier
+        # (`.accessibilityLabel("Rating")`).
+        entry["names"] = names_by_type.get(entry["type"], [])
 
     return list(results.values())
+
+
+def literal_names(line, number):
+    """
+    The plain string literals on one line, each once. A literal with a backslash (an
+    escape or `\\(interpolation)`) can never equal a name read at runtime, so it is left
+    out, and so is every line of a triple-quoted block, which STRING_RE cannot read.
+    """
+    if '"""' in line:
+        return []
+    seen = set()
+    names = []
+    for match in STRING_RE.finditer(line):
+        text = match.group(1)
+        if not text or "\\" in text or text in seen:
+            continue
+        seen.add(text)
+        names.append({"line": number, "text": text})
+    return names
 
 
 def collect_swift_files(paths):
@@ -331,6 +363,9 @@ def main():
             merged[entry["type"]] = entry
         else:
             existing["elements"].extend(entry["elements"])
+            # Names print with the entry's file, so only the same file's can join.
+            if existing["file"] == entry["file"]:
+                existing["names"].extend(entry["names"])
 
     output = {
         "version": INDEX_VERSION,

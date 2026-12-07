@@ -89,10 +89,22 @@ enum SourceIndexer {
         var ordinal: Int = 0
     }
 
+    /// A string literal written inside a type, and its line. Not a declaration: the framework
+    /// uses these only to print a line for a finding the declarations cannot place, such as a
+    /// label built by a helper (`makeLabel("Welcome")`) or named by a modifier
+    /// (`.accessibilityLabel("Rating")`).
+    struct Name {
+        var line: Int
+        var text: String
+    }
+
     struct TypeEntry {
         var type: String
         var file: String
+        /// Line the type is declared on: where a finding about the whole screen points.
+        var line: Int
         var elements: [Element]
+        var names: [Name] = []
     }
 
     // MARK: - Line helpers
@@ -177,6 +189,23 @@ enum SourceIndexer {
         return ""
     }
 
+    /// The plain string literals on one line, each once. A literal with a backslash (an
+    /// escape or `\(interpolation)`) can never equal a name read at runtime, so it is left
+    /// out, and so is every line of a `"""` block, which the quote pattern cannot read.
+    static func literalNames(_ line: String, _ number: Int) -> [Name] {
+        if line.contains("\"\"\"") { return [] }
+        let nsLine = line as NSString
+        var seen = Set<String>()
+        var names: [Name] = []
+        for match in stringRE.matches(in: line, range: NSRange(location: 0, length: nsLine.length)) {
+            let text = group(match, 1, in: nsLine)
+            if text.isEmpty || text.contains("\\") || seen.contains(text) { continue }
+            seen.insert(text)
+            names.append(Name(line: number, text: text))
+        }
+        return names
+    }
+
     static func isIndexable(_ typeName: String) -> Bool {
         if nonViewTypes.contains(typeName) { return false }
         if elementTypes.contains(typeName) { return true }
@@ -203,6 +232,9 @@ enum SourceIndexer {
         // go to the helper, not to the screen around it.
         var typeStack: [(name: String, depth: Int)] = []
         var depth = 0
+        // First declaration line of each type in this file, and the literals written in it.
+        var declLines: [String: Int] = [:]
+        var namesByType: [String: [Name]] = [:]
 
         for (offset, raw) in lines.enumerated() {
             let number = offset + 1
@@ -213,12 +245,15 @@ enum SourceIndexer {
             while let last = typeStack.last, depth <= last.depth { typeStack.removeLast() }
 
             if let decl = firstMatch(typeDeclRE, in: nsLine, anchored: true) {
-                typeStack.append((group(decl, 2, in: nsLine), depth))
+                let name = group(decl, 2, in: nsLine)
+                typeStack.append((name, depth))
+                if declLines[name] == nil { declLines[name] = number }
                 depth += braceDelta(line)
                 continue
             }
 
             if let current = typeStack.last?.name {
+                namesByType[current, default: []].append(contentsOf: literalNames(line, number))
                 let propertyName = firstMatch(propertyDeclRE, in: nsLine, anchored: true)
                     .map { group($0, 1, in: nsLine) }
                 var seenOnLine = Set<String>()
@@ -228,7 +263,8 @@ enum SourceIndexer {
                     if seenOnLine.contains(name) || !isIndexable(name) { continue }
                     seenOnLine.insert(name)
                     if results[current] == nil {
-                        results[current] = TypeEntry(type: current, file: basename, elements: [])
+                        results[current] = TypeEntry(type: current, file: basename,
+                                                     line: declLines[current] ?? 0, elements: [])
                         order.append(current)
                     }
                     results[current]!.elements.append(Element(
@@ -270,6 +306,7 @@ enum SourceIndexer {
                 entry.elements[i].ordinal = counters[kind, default: 0]
                 counters[kind] = entry.elements[i].ordinal + 1
             }
+            entry.names = namesByType[name] ?? []
             entries.append(entry)
         }
         return entries
@@ -287,6 +324,10 @@ enum SourceIndexer {
                     order.append(entry.type)
                 } else {
                     merged[entry.type]!.elements.append(contentsOf: entry.elements)
+                    // Names print with the entry's file, so only the same file's can join.
+                    if merged[entry.type]!.file == entry.file {
+                        merged[entry.type]!.names.append(contentsOf: entry.names)
+                    }
                 }
             }
         }
@@ -371,6 +412,7 @@ enum SourceIndexer {
                 var s = "    {\n"
                 s += "      \"type\": \(jsonString(entry.type)),\n"
                 s += "      \"file\": \(jsonString(entry.file)),\n"
+                s += "      \"line\": \(entry.line),\n"
                 s += "      \"elements\": "
                 if entry.elements.isEmpty {
                     s += "[]"
@@ -384,6 +426,14 @@ enum SourceIndexer {
                         if let p = e.property { fields.append("\"property\": \(jsonString(p))") }
                         fields.append("\"ordinal\": \(e.ordinal)")
                         return "        {\n" + fields.map { "          " + $0 }.joined(separator: ",\n") + "\n        }"
+                    }.joined(separator: ",\n") + "\n      ]"
+                }
+                s += ",\n      \"names\": "
+                if entry.names.isEmpty {
+                    s += "[]"
+                } else {
+                    s += "[\n" + entry.names.map { n in
+                        "        {\n          \"line\": \(n.line),\n          \"text\": \(jsonString(n.text))\n        }"
                     }.joined(separator: ",\n") + "\n      ]"
                 }
                 s += "\n    }"
