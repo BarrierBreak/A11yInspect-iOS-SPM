@@ -16,14 +16,14 @@ In Xcode: **File > Add Package Dependencies…** and enter:
 
     https://github.com/BarrierBreak/A11yInspect-iOS-SPM
 
-Pick version `1.3.4` or later, then add **A11yInspect_Accessibility_Framework** to your app target and/or
+Pick version `1.3.5` or later, then add **A11yInspect_Accessibility_Framework** to your app target and/or
 **A11yInspectTestCases** to your test target.
 
 For Swift packages:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM", from: "1.3.4")
+    .package(url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM", from: "1.3.5")
 ],
 targets: [
     .target(
@@ -53,8 +53,10 @@ Turn on the package's build-tool plugin once, on your **app** target:
 3. Build. The first time, Xcode asks you to trust the plugin: click **Trust & Enable**.
 
 That's all. On every build the plugin reads the target's Swift files and puts
-`a11y_source_index.json` (line numbers) and `source_lint_findings.json` (role and state
-rules) into the app bundle, where the framework reads them. You don't call `.srcLine()`, add
+`a11y_source_index.json` (line numbers), `source_lint_findings.json` (role and state
+rules) and `source_lint_findings_xctest.json` (the same rules for **A11yInspectTestCases**, which also
+covers SwiftUI screens that use no `.srcLine()`) into the app bundle, where the frameworks
+read them. You don't call `.srcLine()`, add
 a Run Script phase or change **User Script Sandboxing**. Line numbers need nothing else
 installed; the role and state rules also need `python3`, and are skipped with one build
 warning when it is missing.
@@ -89,7 +91,8 @@ and `source_role_linter.py`:
   app's Documents folder (`AccessibilityDB.sqlite` and `A11yInspectTestCases.sqlite`);
   nothing needs to be added to your app.
 - Optional source-analysis results are read from your app bundle if present:
-  `a11y_source_index.json` and `source_lint_findings.json`.
+  `a11y_source_index.json`, `source_lint_findings.json` and (by **A11yInspectTestCases** only)
+  `source_lint_findings_xctest.json`.
 - Show the floating scan button from one library only. Both libraries hook
   `UIViewController.viewDidAppear` for it, so enabling both buttons in the same process
   makes them interfere.

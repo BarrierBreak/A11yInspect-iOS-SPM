@@ -7,6 +7,9 @@
 //
 //    a11y_source_index.json     line numbers for findings (SourceIndexer.swift, native Swift)
 //    source_lint_findings.json  role/state source rules (Scripts/source_role_linter.py)
+//    source_lint_findings_xctest.json
+//                               the same, run with `--xctest`: read only by the XCTest
+//                               framework (A11yInspectTestCases), never by the overlay
 //
 //  The linter is still Python. If python3 or the script cannot run, the tool writes an
 //  empty findings list (`[]`), which the framework treats the same as no file, prints one
@@ -15,6 +18,7 @@
 //  Usage:
 //    A11yInspectSourceTool index <directory-or-file> [...]       index JSON to stdout
 //    A11yInspectSourceTool build --index-out <file> --lint-out <file>
+//                                [--xctest-lint-out <file>]
 //                                [--linter <source_role_linter.py>] -- <swift files...>
 //
 
@@ -36,7 +40,7 @@ func write(_ text: String, to path: String) -> Bool {
 }
 
 /// Runs the Python linter over `files` and returns its JSON, or nil with a warning.
-func runLinter(script: String, files: [String]) -> String? {
+func runLinter(script: String, files: [String], xctest: Bool = false) -> String? {
     guard FileManager.default.fileExists(atPath: script) else {
         warn("source_role_linter.py not found at \(script); role/state source rules are skipped.")
         return nil
@@ -48,7 +52,7 @@ func runLinter(script: String, files: [String]) -> String? {
     }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: python)
-    process.arguments = ["-I", script, "--json"] + files
+    process.arguments = ["-I", script, "--json"] + (xctest ? ["--xctest"] : []) + files
     var environment = ProcessInfo.processInfo.environment
     // The script lives in the package checkout, which the build must not write to.
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -91,6 +95,7 @@ func runLinter(script: String, files: [String]) -> String? {
 func build(_ args: [String]) -> Int32 {
     var indexOut: String?
     var lintOut: String?
+    var xctestLintOut: String?
     var linter: String?
     var files: [String] = []
     var i = 0
@@ -98,6 +103,7 @@ func build(_ args: [String]) -> Int32 {
         switch args[i] {
         case "--index-out" where i + 1 < args.count: indexOut = args[i + 1]; i += 2
         case "--lint-out" where i + 1 < args.count: lintOut = args[i + 1]; i += 2
+        case "--xctest-lint-out" where i + 1 < args.count: xctestLintOut = args[i + 1]; i += 2
         case "--linter" where i + 1 < args.count: linter = args[i + 1]; i += 2
         case "--": files = Array(args[(i + 1)...]); i = args.count
         default:
@@ -119,7 +125,17 @@ func build(_ args: [String]) -> Int32 {
        let found = runLinter(script: linter, files: swiftFiles.map(\.path)) {
         lint = found
     }
-    return write(lint, to: lintOut) ? 0 : 1
+    guard write(lint, to: lintOut) else { return 1 }
+
+    if let xctestLintOut {
+        var xctestLint = "[]\n"
+        if let linter, !swiftFiles.isEmpty,
+           let found = runLinter(script: linter, files: swiftFiles.map(\.path), xctest: true) {
+            xctestLint = found
+        }
+        guard write(xctestLint, to: xctestLintOut) else { return 1 }
+    }
+    return 0
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())

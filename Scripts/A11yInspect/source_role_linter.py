@@ -645,6 +645,8 @@ def nearest_following_src_line(lines, anchor_idx, max_lines=40):
     for i in range(anchor_idx, min(anchor_idx + max_lines, len(lines))):
         if SRC_LINE_CALL_RE.search(lines[i]):
             return i
+    if 0 <= anchor_idx < len(lines) and not _file_tags_itself(lines):
+        return anchor_idx
     return None
 
 
@@ -1051,6 +1053,8 @@ def check_selection_state(files):
                 if SRC_LINE_CALL_RE.search(w_line):
                     reported_index = idx
                     break
+            if reported_index is None and window and not _file_tags_itself(lines):
+                reported_index = window[0][0]
             if reported_index is None:
                 continue  # no confirmed anchor — do not guess at an unverified line
 
@@ -1175,6 +1179,8 @@ def check_disabled_state(files):
                 if SRC_LINE_CALL_RE.search(w_line):
                     reported_index = idx
                     break
+            if reported_index is None and window and not _file_tags_itself(lines):
+                reported_index = window[0][0]
             if reported_index is None:
                 continue
 
@@ -1248,6 +1254,8 @@ def check_busy_state(files):
                 if SRC_LINE_CALL_RE.search(w_line):
                     reported_index = idx
                     break
+            if reported_index is None and window and not _file_tags_itself(lines):
+                reported_index = window[0][0]
             if reported_index is None:
                 continue
 
@@ -1322,6 +1330,8 @@ def check_text_validation_state(files):
                 if SRC_LINE_CALL_RE.search(w_line):
                     reported_index = idx
                     break
+            if reported_index is None and window and not _file_tags_itself(lines):
+                reported_index = window[0][0]
             if reported_index is None:
                 continue
 
@@ -2395,6 +2405,8 @@ def check_state_update_verify(files):
             for idx, w_line in window:
                 if SRC_LINE_CALL_RE.search(w_line):
                     return idx
+            if window and not _file_tags_itself(lines):
+                return window[0][0]
             return None
 
         # Boolean toggles, including the `Button { ident.toggle() }` form.
@@ -2728,7 +2740,10 @@ def check_swiftui_text_clipping(files):
             anchor = nearest_following_src_line(lines, i)
             if anchor is None:
                 continue
-            chain = " ".join(lines[i:anchor + 1])
+            if _file_tags_itself(lines):
+                chain = " ".join(lines[i:anchor + 1])
+            else:  # untagged file: the anchor is the Text line itself, so read its whole chain
+                chain = " ".join(l for _, l in modifier_chain_window(lines, i))
 
             # Free to grow, explicitly: a scale factor or fixedSize means the text is never
             # cut, whatever else the chain says.
@@ -2837,6 +2852,8 @@ def check_swiftui_hidden_from_screen_reader(files):
                 continue
 
             src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src and window and not _file_tags_itself(lines):
+                src = [window[0][0]]
             if not src:
                 continue
             anchor = src[-1]
@@ -2954,6 +2971,8 @@ def check_swiftui_focus_ring(files):
             if not FOCUSED_RE.search(chain):
                 continue
             src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src and window and not _file_tags_itself(lines):
+                src = [window[0][0]]
             if not src:
                 continue
             anchor = src[-1]
@@ -3407,6 +3426,8 @@ def check_focus_ring_contrast(files):
                 if not any(w[0] == idx for w in window) and not (window[0][0] <= idx <= window[-1][0]):
                     continue
                 src = [i for i, l in window if SRC_LINE_CALL_RE.search(l)]
+                if not src and window and not _file_tags_itself(lines):
+                    src = [window[0][0]]
                 if not src:
                     continue
                 anchor = src[-1]
@@ -3593,6 +3614,8 @@ def check_swiftui_inline_link_colour(files):
                 if not call:
                     continue
             src = [idx for idx, l in window if SRC_LINE_CALL_RE.search(l)]
+            if not src and window and not _file_tags_itself(lines):
+                src = [window[0][0]]
             if not src:
                 continue
 
@@ -3663,10 +3686,35 @@ TOUCH_UP_RE = re.compile(r'\.onTapGesture\b|\bTapGesture\s*\(')
 PLACEHOLDER_FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(\s*"([^"]*)"')
 
 
-def _first_src(window):
+# XCTest-only rules, switched on by `--xctest`. Off (the default) the output is exactly what
+# the overlay framework has always read; on, it adds what only the XCTest framework consumes:
+# untagged SwiftUI files anchored on each control's line, and the wider loading-indicator rule.
+XCTEST_RULES = False
+
+_TAGS_ITSELF = {}
+
+
+def _file_tags_itself(lines):
+    """Whether this file uses `.srcLine()` anywhere. A SwiftUI file that never does is anchored
+    on each control's own line instead, so a screen needs no `.srcLine()` to be checked."""
+    if lines is None or not XCTEST_RULES:
+        return True
+    hit = _TAGS_ITSELF.get(id(lines))
+    if hit is None or hit[0] is not lines:
+        # Only SwiftUI files fall back: UIKit screens are tagged at run time by the auto-tagger.
+        swiftui = any(l.strip() == "import SwiftUI" for l in lines)
+        tagged = any(SRC_LINE_CALL_RE.search(l) for l in lines if not l.lstrip().startswith("//"))
+        hit = (lines, not swiftui or tagged)
+        _TAGS_ITSELF[id(lines)] = hit
+    return hit[1]
+
+
+def _first_src(window, lines=None):
     for idx, l in window:
         if SRC_LINE_CALL_RE.search(l):
             return idx
+    if window and not _file_tags_itself(lines):
+        return window[0][0]
     return None
 
 
@@ -3722,7 +3770,7 @@ def check_swiftui_new_rules(files):
             if m:
                 kind = m.group(1)
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     chain = modifiers_at_depth_zero(window)
                     own_q = QUOTED_LABEL_RE.search(line)
@@ -3765,7 +3813,7 @@ def check_swiftui_new_rules(files):
                 if kind in ("TextField", "SecureField"):
                     pm = PLACEHOLDER_FIELD_RE.match(line)
                     window2 = modifier_chain_window(lines, i, max_lines=60)
-                    anchor2 = _first_src(window2)
+                    anchor2 = _first_src(window2, lines)
                     if pm and pm.group(2) and anchor2 is not None:
                         chain2 = "\n".join(l for _, l in window2)
                         if not re.search(r'\.accessibilityLabel\s*\(', chain2) and not _labelled_above(lines, i):
@@ -3775,14 +3823,14 @@ def check_swiftui_new_rules(files):
 
             if TOUCH_UP_RE.search(line):
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, nearby_label(lines, i),
                         "tap action runs when the touch is released, so it can be cancelled")
 
             if GESTURE_TRIGGER_RE.search(line):
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is None:
                     continue
                 chain = "\n".join(l for _, l in window)
@@ -3855,6 +3903,127 @@ def error_is_announced(line, text):
     return bool(re.search(r'(?:\b\w*[Aa]nnounce\w*|UIAccessibility\.post)\s*\([^)]*\b' + name + r'\b', text))
 FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(')
 PROGRESS_RE = re.compile(r'^\s*ProgressView\b')
+
+# Loading indicators beyond a bare ProgressView: a spinner drawn on a button's fill, and a
+# custom indicator built from shapes (a ring, bouncing dots, skeleton bars). A custom one is
+# recognised only when its stack says it is loading — a label with loading wording, or the
+# .updatesFrequently trait — so ordinary decorative shapes are never judged as indicators.
+LOADING_WORDS_RE = re.compile(
+    r'\b(?:loading|refreshing|submitting|in progress|please wait|busy|saving|uploading|'
+    r'downloading|syncing|processing)\b', re.I)
+LOADING_STACK_RE = re.compile(r'^\s*(ZStack|HStack|VStack)\b')
+LOADING_SHAPE_RE = re.compile(r'^\s*(?:Circle|Capsule|Ellipse|Rectangle|RoundedRectangle)\b')
+SHAPE_PAINT_CALLS = (".stroke", ".fill", ".foregroundStyle", ".foregroundColor")
+A11Y_LABEL_TEXT_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"([^"]{1,60})"')
+BUTTON_OPEN_RE = re.compile(r'^\s*Button\b')
+
+
+def _block_end(lines, i, limit=40):
+    """Index of the line closing the block line i leaves open (`Button(action: {}) {` leaves
+    one open: the label's), or None when line i opens nothing."""
+    depth = lines[i].count("{") - lines[i].count("}")
+    if depth <= 0:
+        return None
+    for j in range(i + 1, min(i + limit, len(lines))):
+        depth += lines[j].count("{") - lines[j].count("}")
+        if depth <= 0:
+            return j
+    return None
+
+
+def _trailing_chain(lines, end, limit=20):
+    """The `.modifier(...)` lines written after the brace on line `end`, as (idx, line) pairs."""
+    out, depth = [], 0
+    for k in range(end + 1, min(end + 1 + limit, len(lines))):
+        st = lines[k].strip()
+        if not st or st.startswith("//"):
+            continue
+        if depth <= 0 and not st.startswith("."):
+            break
+        out.append((k, lines[k]))
+        depth += (st.count("(") - st.count(")")) + (st.count("{") - st.count("}"))
+    return out
+
+
+def _loading_label(chain):
+    m = A11Y_LABEL_TEXT_RE.search(chain)
+    return m.group(1) if m else source_label(chain)
+
+
+def _enclosing_button_fill(lines, i):
+    """The fill of the Button whose label holds line i: its .background colour, or its .tint
+    when the style paints the tint (.borderedProminent). None when line i is not in one."""
+    for j in range(i - 1, max(-1, i - 10), -1):
+        if not BUTTON_OPEN_RE.match(lines[j]):
+            continue
+        end = _block_end(lines, j)
+        if end is None or end < i:
+            return None
+        chain = "\n".join(l for _, l in _trailing_chain(lines, end))
+        fill = _call_color(chain, ".background")
+        if fill is not None:
+            return fill
+        if "borderedProminent" in chain:
+            return _call_color(chain, ".tint")
+        return None
+    return None
+
+
+def loading_indicators(lines):
+    """Every loading indicator in a file whose colours can be read, as
+    (window, label, foreground, surface): `window` holds the (idx, line) pairs that
+    `_first_src` anchors on."""
+    out = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith("//"):
+            continue
+        if PROGRESS_RE.match(line):
+            window = modifier_chain_window(lines, i, max_lines=40)
+            chain = "\n".join(l for _, l in window)
+            tint = _call_color(chain, ".tint")
+            if tint is None:
+                continue
+            if not XCTEST_RULES:
+                out.append((window, source_label(chain), tint, _surface_color(chain)))
+                continue
+            surface = _surface_color(chain) if ".background" in chain else (
+                _enclosing_button_fill(lines, i) or _surface_color(chain))
+            out.append((window, _loading_label(chain), tint, surface))
+            continue
+        if not XCTEST_RULES:
+            continue
+        stack = LOADING_STACK_RE.match(line)
+        if not stack or "{" not in line:
+            continue
+        end = _block_end(lines, i)
+        if end is None or end == i:
+            continue
+        trailing = _trailing_chain(lines, end)
+        chain = "\n".join(l for _, l in trailing)
+        named = A11Y_LABEL_TEXT_RE.search(chain)
+        if not ((named and LOADING_WORDS_RE.search(named.group(1))) or ".updatesFrequently" in chain):
+            continue
+        body = lines[i + 1:end]
+        if any(re.search(r'\b(?:Text|ProgressView|Button|Image|TextField|Toggle)\b', b) for b in body):
+            continue
+        colours = []
+        for k in range(i + 1, end):
+            if not LOADING_SHAPE_RE.match(lines[k]):
+                continue
+            shape = "\n".join(l for _, l in modifier_chain_window(lines, k, max_lines=10))
+            for call in SHAPE_PAINT_CALLS:
+                c = _call_color(shape, call)
+                if c is not None:
+                    colours.append(c)
+                    break
+        if not colours:
+            continue
+        fg = colours[-1]
+        # Layered (ZStack): the indicator is drawn on the shape beneath it, e.g. a ring's track.
+        behind = next((c for c in colours[:-1] if c != fg), None) if stack.group(1) == "ZStack" else None
+        out.append(([(i, line)] + trailing, named.group(1) if named else "", fg, behind or _surface_color(chain)))
+    return out
+
 TINT_CONTROL_RE = re.compile(r'^\s*(Toggle|Slider)\s*[\(\{]')
 ICON_RE = re.compile(r'^\s*Image\s*\(\s*systemName\s*:')
 TAB_RE = re.compile(r'^\s*TabView\b')
@@ -3876,6 +4045,10 @@ def _call_color(chain, call):
 
 
 def _surface_color(chain):
+    # Read the whole `.background(...)` call: `Color(hex: "#F0F0F0")` nests parentheses.
+    bg = _call_color(chain, ".background") if XCTEST_RULES else None
+    if bg is not None:
+        return bg
     bg_match = re.search(r'\.background\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)', chain)
     if bg_match:
         bg = first_measurable_color(bg_match.group(1))
@@ -3901,6 +4074,14 @@ def check_swiftui_batch2_rules(files):
             findings.append({"check": check, "severity": severity, "file": path,
                              "line": anchor + 1, "element": element, "detail": detail})
 
+        # Loading indicator contrast: ProgressView, a spinner on a button, custom indicators.
+        for window, element, fg, surface in loading_indicators(lines):
+            anchor = _first_src(window, lines)
+            ratio = contrast_ratio_rgb(fg, surface)
+            if anchor is not None and ratio < 3.0:
+                add("SWIFTUI_LOADING_CONTRAST", "FAIL", anchor, element,
+                    f"loading indicator contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+
         titled = False
         for i, line in enumerate(lines):
             stripped = line.strip()
@@ -3918,7 +4099,7 @@ def check_swiftui_batch2_rules(files):
             wording = error_wording_of(line, text)
             if wording is not None and not error_is_announced(line, text):
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
                                                     modifiers_at_depth_zero(window)):
                     near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
@@ -3930,7 +4111,7 @@ def check_swiftui_batch2_rules(files):
             # Text field border contrast.
             if FIELD_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     chain = "\n".join(l for _, l in window)
                     border = _call_color(chain, ".border")
@@ -3947,23 +4128,11 @@ def check_swiftui_batch2_rules(files):
                             add("SWIFTUI_FIELD_BORDER_CONTRAST", "FAIL", anchor, source_label(chain),
                                 f"field border contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
 
-            # Loading indicator contrast.
-            if PROGRESS_RE.match(line):
-                window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
-                if anchor is not None:
-                    chain = "\n".join(l for _, l in window)
-                    tint = _call_color(chain, ".tint")
-                    if tint is not None:
-                        ratio = contrast_ratio_rgb(tint, _surface_color(chain))
-                        if ratio < 3.0:
-                            add("SWIFTUI_LOADING_CONTRAST", "FAIL", anchor, source_label(chain),
-                                f"loading indicator contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
 
             # Other non-text controls: switch / slider tint, icon colour.
             if TINT_CONTROL_RE.match(line) or ICON_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     chain = "\n".join(l for _, l in window)
                     colour = _call_color(chain, ".tint")
@@ -3978,7 +4147,7 @@ def check_swiftui_batch2_rules(files):
             # Tab control hidden from VoiceOver.
             if TAB_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=120)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
                                                     modifiers_at_depth_zero(window)):
                     add("SWIFTUI_TAB_HIDDEN", "VALIDATE", anchor, "TabView",
@@ -3988,7 +4157,7 @@ def check_swiftui_batch2_rules(files):
             if MODAL_CONTAINER_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=120)
                 chain0 = modifiers_at_depth_zero(window)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is None or not MODAL_TRAIT_RE.search(chain0):
                     continue
                 body = "\n".join(l for _, l in window)
@@ -4085,7 +4254,7 @@ def check_swiftui_batch3_rules(files):
             # A view that only a tap drives, declared a button.
             if TAP_HOST_RE.search(line):
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     whole = _chain_before(lines, i) + "\n" + "\n".join(l for _, l in window)
                     if COMPLEX_GESTURE_RE.search(whole) is None and re.search(r'\.accessibilityAddTraits\s*\([^)]*\.isButton', whole):
@@ -4101,7 +4270,7 @@ def check_swiftui_batch3_rules(files):
             # itself; this one is only as reachable as its own modifiers make it.
             if TAP_HOST_RE.search(line):
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     whole = _chain_before(lines, i) + "\n" + "\n".join(l for _, l in window)
                     if re.search(r'\.accessibilityAddTraits\s*\([^)]*\.isLink', whole):
@@ -4124,11 +4293,11 @@ def check_swiftui_batch3_rules(files):
                 if ADJUSTABLE_ACTION_RE.search(line):
                     window = modifier_chain_window(lines, i, max_lines=40)
                     chain0 = _chain_before(lines, i) + "\n" + modifiers_at_depth_zero(window)
-                    anchor = _src_in(window)
+                    anchor = _src_in(window, lines)
                 else:
                     window = modifier_chain_window(lines, i, max_lines=40)
                     chain0 = modifiers_at_depth_zero(window)
-                    anchor = _src_in(window)
+                    anchor = _src_in(window, lines)
                 if anchor is not None and re.search(r'\.focusable\s*\(\s*false\s*\)', chain0) \
                         and not re.search(r'\.disabled\s*\(\s*true\s*\)', chain0):
                     add("SWIFTUI_CONTROL_NOT_FOCUSABLE", "FAIL", anchor, source_label(lines[i] + "\n" + "\n".join(l for _, l in window)) or nearby_label(lines, i),
@@ -4138,7 +4307,7 @@ def check_swiftui_batch3_rules(files):
             fm = FIELD_RE.match(line)
             if fm:
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None:
                     chain = "\n".join(l for _, l in window)
                     kind = fm.group(1)
@@ -4155,7 +4324,7 @@ def check_swiftui_batch3_rules(files):
             # A modal that can be closed.
             if MODAL_CONTAINER_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=120)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None and MODAL_TRAIT_RE.search(modifiers_at_depth_zero(window)):
                     body = "\n".join(l for _, l in window)
                     has_escape = re.search(r'\.accessibilityAction\s*\(\s*\.escape', body) is not None
@@ -4173,7 +4342,7 @@ def check_swiftui_batch3_rules(files):
             cm = NATIVE_CONTROL_RE.match(line)
             if cm and cm.group(1) in INTERACTIVE_KINDS:
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 pm = SORT_PRIORITY_RE.search(modifiers_at_depth_zero(window))
                 if anchor is not None and pm:
                     sorted_controls.append({"line": i, "indent": _indent(line), "anchor": anchor,
@@ -4232,12 +4401,14 @@ SUGGESTION_RE = re.compile(r'\b(?:please|try|enter|use|check|verify|make sure|en
 HIDDEN_TRUE_RE = re.compile(r'\.accessibilityHidden\s*\(\s*true\s*\)')
 
 
-def _src_in(window):
+def _src_in(window, lines=None):
     """The `.srcLine()` line of a chain, searched from its end so a child view's tag inside
     a closure is not taken for the construct's own."""
     for idx, l in reversed(window):
         if SRC_LINE_CALL_RE.search(l):
             return idx
+    if window and not _file_tags_itself(lines):
+        return window[0][0]
     return None
 
 
@@ -4266,7 +4437,7 @@ def check_swiftui_batch4_rules(files):
             # Map text alternative.
             if MAP_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _src_in(window)
+                anchor = _src_in(window, lines)
                 if anchor is None:
                     continue
                 chain0 = modifiers_at_depth_zero(window)
@@ -4283,7 +4454,7 @@ def check_swiftui_batch4_rules(files):
             # Native slider: the system supplies its value unless the app blanks it.
             if SLIDER_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _src_in(window)
+                anchor = _src_in(window, lines)
                 if anchor is None or anchor in judged_adjustable:
                     continue
                 chain0 = modifiers_at_depth_zero(window)
@@ -4306,7 +4477,7 @@ def check_swiftui_batch4_rules(files):
             if ADJUSTABLE_ACTION_RE.search(line):
                 before = _chain_before(lines, i)
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _src_in(window)
+                anchor = _src_in(window, lines)
                 if anchor is None:
                     anchor = next((i - k for k in range(1, 13)
                                    if i - k >= 0 and SRC_LINE_CALL_RE.search(lines[i - k])
@@ -4330,7 +4501,7 @@ def check_swiftui_batch4_rules(files):
             tm = TEXT_CALL_RE.match(line)
             if tm and ERROR_WORDING_RE.search(tm.group(1)) and SUGGESTION_RE.search(tm.group(1)):
                 window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is None or HIDDEN_TRUE_RE.search(modifiers_at_depth_zero(window)):
                     continue  # a hidden error is BB40095's
                 near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
@@ -4381,7 +4552,7 @@ def check_swiftui_focus_redirect(files):
             for i, line in enumerate(lines):
                 if re.search(r'\.(?:focused|accessibilityFocused)\s*\(\s*\$' + var + r'\b', line):
                     window = modifier_chain_window(lines, i, max_lines=20)
-                    anchor = _first_src(window)
+                    anchor = _first_src(window, lines)
                     if anchor is not None:
                         add("SWIFTUI_FOCUS_ORDER_CHANGED", "VALIDATE", anchor,
                             source_label("\n".join(l for _, l in window)) or var,
@@ -4446,6 +4617,14 @@ def check_swiftui_batch5_rules(files):
             findings.append({"check": check, "severity": severity, "file": path,
                              "line": anchor + 1, "element": element, "detail": detail})
 
+        # A loading indicator drawn clearly.
+        for window, element, fg, surface in loading_indicators(lines):
+            anchor = _first_src(window, lines)
+            ratio = contrast_ratio_rgb(fg, surface)
+            if anchor is not None and ratio >= 3.0:
+                add("SWIFTUI_LOADING_CONTRAST_OK", "PASS", anchor, element,
+                    f"loading indicator contrast ratio {ratio:.2f}:1 meets the 3:1 minimum")
+
         for i, line in enumerate(lines):
             if line.strip().startswith("//"):
                 continue
@@ -4453,7 +4632,7 @@ def check_swiftui_batch5_rules(files):
             # A modal: the passing side of the escape and keyboard rules.
             if MODAL_CONTAINER_RE.match(line):
                 window = modifier_chain_window(lines, i, max_lines=120)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is not None and MODAL_TRAIT_RE.search(modifiers_at_depth_zero(window)):
                     body = "\n".join(l for _, l in window)
                     name = source_label(body)
@@ -4471,24 +4650,12 @@ def check_swiftui_batch5_rules(files):
                         add("SWIFTUI_MODAL_ACCESSIBLE", "PASS", anchor, name,
                             "dialog has a dismiss button or an escape action, so a screen-reader user can leave it")
 
-            # A loading indicator drawn clearly.
-            if PROGRESS_RE.match(line):
-                window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window)
-                if anchor is not None:
-                    chain = "\n".join(l for _, l in window)
-                    tint = _call_color(chain, ".tint")
-                    if tint is not None:
-                        ratio = contrast_ratio_rgb(tint, _surface_color(chain))
-                        if ratio >= 3.0:
-                            add("SWIFTUI_LOADING_CONTRAST_OK", "PASS", anchor, source_label(chain),
-                                f"loading indicator contrast ratio {ratio:.2f}:1 meets the 3:1 minimum")
 
             # A status message and whether it is a live region.
             wording = _status_wording_of(line, text)
             if wording is not None:
                 window = modifier_chain_window(lines, i, max_lines=20)
-                anchor = _first_src(window)
+                anchor = _first_src(window, lines)
                 if anchor is None:
                     continue
                 chain = modifiers_at_depth_zero(window)
@@ -4509,7 +4676,9 @@ def check_swiftui_batch5_rules(files):
 def main():
     args = sys.argv[1:]
     emit_json = "--json" in args
-    paths = [a for a in args if a != "--json"]
+    global XCTEST_RULES
+    XCTEST_RULES = "--xctest" in args
+    paths = [a for a in args if a not in ("--json", "--xctest")]
     if not paths:
         print("Usage: source_role_linter.py [--json] <directory-or-file> [...]")
         sys.exit(1)

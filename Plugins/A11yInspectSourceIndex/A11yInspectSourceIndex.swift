@@ -8,7 +8,8 @@
 //    Target > Build Phases > Run Build Tool Plug-ins > + > A11yInspectSourceIndex
 //
 //  On every build it runs A11yInspectSourceTool over the target's Swift files and adds
-//  a11y_source_index.json and source_lint_findings.json to the app bundle, which is where
+//  a11y_source_index.json, source_lint_findings.json and source_lint_findings_xctest.json
+//  (XCTest framework only) to the app bundle, which is where
 //  the framework looks for them. It replaces the old Run Script phase, so it needs no
 //  python3 for line numbers and no change to User Script Sandboxing.
 //
@@ -57,6 +58,8 @@ private func makeCommands(tool: URL, workDirectory: URL, files: [URL]) throws ->
     guard !files.isEmpty else { return [] }
     let indexOut = workDirectory.appendingPathComponent("a11y_source_index.json")
     let lintOut = workDirectory.appendingPathComponent("source_lint_findings.json")
+    // Read only by the XCTest framework; the overlay keeps reading source_lint_findings.json.
+    let xctestLintOut = workDirectory.appendingPathComponent("source_lint_findings_xctest.json")
     let linter = linterScript()
     var inputs = files
     if FileManager.default.fileExists(atPath: linter.path) { inputs.append(linter) }
@@ -67,9 +70,10 @@ private func makeCommands(tool: URL, workDirectory: URL, files: [URL]) throws ->
             arguments: ["build",
                         "--index-out", indexOut.path,
                         "--lint-out", lintOut.path,
+                        "--xctest-lint-out", xctestLintOut.path,
                         "--linter", linter.path,
                         "--"] + files.map(\.path),
             inputFiles: inputs,
-            outputFiles: [indexOut, lintOut])
+            outputFiles: [indexOut, lintOut, xctestLintOut])
     ]
 }
