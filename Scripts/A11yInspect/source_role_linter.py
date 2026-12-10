@@ -4184,8 +4184,7 @@ def check_swiftui_batch2_rules(files):
 #   SWIFTUI_GESTURE_ONLY_ACTION          PASS      BB40072  the same, with an .accessibilityAction
 #   SWIFTUI_LINK_NOT_KEYBOARD_OPERABLE   FAIL      BB41067  a tap-driven .isLink view a keyboard cannot reach or press
 #   SWIFTUI_CONTROL_NOT_FOCUSABLE        FAIL      BB41036  a Toggle/Slider/Stepper switched off with .focusable(false)
-#   SWIFTUI_AUTOCOMPLETE_MISSING         FAIL      BB40091  a personal-data field with no .textContentType
-#   SWIFTUI_AUTOCOMPLETE_SPECIFIED       PASS      BB40092  a field that declares .textContentType
+#   SWIFTUI_AUTOCOMPLETE_SPECIFIED       VALIDATE  BB40091  a field that declares .textContentType
 #   SWIFTUI_MODAL_DISMISSIBLE            PASS      BB40114  an .isModal view with a dismiss button or escape action
 #   SWIFTUI_FOCUS_ORDER_CHANGED          VALIDATE  BB40053  .accessibilitySortPriority puts a control ahead of one above it
 #                                                  also: .onChange(of: <focus state>) that reassigns that focus state
@@ -4198,35 +4197,10 @@ KB_FOCUS_CONTROL_RE = re.compile(
     r'^\s*(?:Toggle|Slider|Stepper|Picker|DatePicker|ColorPicker|TextField|SecureField)\s*\(')
 TAP_HOST_RE = re.compile(r'\.onTapGesture\b|\.gesture\s*\(\s*TapGesture\b')
 SORT_PRIORITY_RE = re.compile(r'\.accessibilitySortPriority\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)')
-PURPOSE_KEYWORDS = (
-    ("an email address", ("email", "e-mail")),
-    ("a phone number", ("phone", "mobile number", "telephone")),
-    ("a password", ("password", "passcode")),
-    ("a name", ("full name", "first name", "last name", "surname", "your name", "username", "user name")),
-    ("an address", ("street", "address", "city", "postal", "postcode", "zip")),
-    ("a birth date", ("birthday", "date of birth", "birth date")),
-    ("a payment card", ("card number", "credit card")),
-)
 
 
 def _indent(line):
     return len(line) - len(line.lstrip(" "))
-
-
-def _field_purpose(kind, line, chain):
-    """What a text field collects, when its type, keyboard or wording says so."""
-    if kind == "SecureField":
-        return "a password"
-    if re.search(r'\.keyboardType\s*\(\s*\.emailAddress', chain):
-        return "an email address"
-    if re.search(r'\.keyboardType\s*\(\s*\.(?:phonePad|namePhonePad)', chain):
-        return "a phone number"
-    words = " ".join(re.findall(r'"([^"]*)"', line) +
-                     re.findall(r'\.accessibilityLabel\s*\(\s*"([^"]*)"', chain)).lower()
-    for purpose, keys in PURPOSE_KEYWORDS:
-        if any(k in words for k in keys):
-            return purpose
-    return None
 
 
 def check_swiftui_batch3_rules(files):
@@ -4310,16 +4284,10 @@ def check_swiftui_batch3_rules(files):
                 anchor = _first_src(window, lines)
                 if anchor is not None:
                     chain = "\n".join(l for _, l in window)
-                    kind = fm.group(1)
                     name = source_label(chain)
                     if re.search(r'\.textContentType\s*\(', chain):
                         add("SWIFTUI_AUTOCOMPLETE_SPECIFIED", "PASS", anchor, name,
                             "field declares its purpose with .textContentType")
-                    else:
-                        purpose = _field_purpose(kind, line, chain)
-                        if purpose:
-                            add("SWIFTUI_AUTOCOMPLETE_MISSING", "FAIL", anchor, name,
-                                f"field collects {purpose} but has no .textContentType")
 
             # A modal that can be closed.
             if MODAL_CONTAINER_RE.match(line):
