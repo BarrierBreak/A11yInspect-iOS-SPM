@@ -4026,6 +4026,59 @@ def loading_indicators(lines):
 
 TINT_CONTROL_RE = re.compile(r'^\s*(Toggle|Slider)\s*[\(\{]')
 ICON_RE = re.compile(r'^\s*Image\s*\(\s*systemName\s*:')
+# A control whose label is an icon: `Button { } label: { Image(systemName: ...) }`. The control
+# carries the `.srcLine()` tag, so it is the control that is judged — not the Image inside it.
+ICON_HOST_RE = re.compile(r'^\s*(Button|Menu|NavigationLink|Link)\s*[\(\{]')
+LABEL_CLOSURE_RE = re.compile(r'\blabel\s*:\s*\{')
+TEXT_VIEW_RE = re.compile(r'\bText\s*\(')
+
+
+def host_modifier_text(window):
+    """The modifiers written directly on the control `window` describes — `.accessibilityLabel`,
+    `.foregroundStyle`, `.background` after its closing brace — with string literals kept, so a
+    `Color(hex: "#...")` stays readable. Modifiers inside the control's closures are left out."""
+    def delta(text):
+        return (text.count("{") - text.count("}")) + (text.count("(") - text.count(")"))
+    out, depth, capturing = [], 0, False
+    for _, text in window:
+        starts_modifier = depth == 0 and text.strip().startswith(".")
+        if starts_modifier:
+            capturing = True
+        if capturing:
+            out.append(text)
+        depth += delta(text)
+        if depth <= 0:
+            capturing = False
+    return "\n".join(out)
+
+
+def icon_surface(icon_chain, host_chain):
+    """What an icon is drawn on: its own `.background`, else the control's, else the white page."""
+    return (_call_color(icon_chain, ".background")
+            or _call_color(host_chain, ".background")
+            or (255, 255, 255))
+
+
+def icon_host_icons(lines, window):
+    """The icon-only label of the control `window` describes, as [(image_line_index, chain_text)].
+
+    Empty when the control's label shows text — the text is judged for contrast as text, and an
+    icon beside it is not what the control is understood by. For `NavigationLink { destination }
+    label: { icon }` only the `label:` closure is read, never the destination screen."""
+    start = 0
+    for pos, (_, text) in enumerate(window):
+        if LABEL_CLOSURE_RE.search(text):
+            start = pos
+            break
+    region = window[start:]
+    if any(TEXT_VIEW_RE.search(text) for _, text in region):
+        return []
+    icons = []
+    for idx, text in region:
+        if ICON_RE.match(text) and not text.strip().startswith("//"):
+            chain = "\n".join(l for _, l in modifier_chain_window(lines, idx, max_lines=40))
+            icons.append((idx, chain))
+    return icons
 TAB_RE = re.compile(r'^\s*TabView\b')
 MODAL_TRAIT_RE = re.compile(r'\.accessibilityAddTraits\s*\([^)]*\.isModal')
 MODAL_CONTAINER_RE = re.compile(
@@ -4045,8 +4098,9 @@ def _call_color(chain, call):
 
 
 def _surface_color(chain):
-    # Read the whole `.background(...)` call: `Color(hex: "#F0F0F0")` nests parentheses.
-    bg = _call_color(chain, ".background") if XCTEST_RULES else None
+    # Read the whole `.background(...)` call: `Color(hex: "#F0F0F0")` nests parentheses, and
+    # the shortcut below stops at the first `)`, so it never saw a hex background.
+    bg = _call_color(chain, ".background")
     if bg is not None:
         return bg
     bg_match = re.search(r'\.background\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)', chain)
@@ -4065,6 +4119,7 @@ def check_swiftui_batch2_rules(files):
             continue
         lines = text.splitlines()
         seen = set()
+        icon_done = set()   # Image lines already judged through the control that holds them
 
         def add(check, severity, anchor, element, detail):
             key = (check, anchor)
@@ -4129,8 +4184,29 @@ def check_swiftui_batch2_rules(files):
                                 f"field border contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
 
 
+            # An icon-only Button / Menu / NavigationLink / Link: the icon colour against the
+            # surface it is drawn on. The control holds the source tag, so it anchors the finding.
+            if ICON_HOST_RE.match(line):
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window, lines)
+                if anchor is not None:
+                    host_chain = host_modifier_text(window)
+                    for icon_idx, icon_chain in icon_host_icons(lines, window):
+                        icon_done.add(icon_idx)
+                        colour = (_call_color(icon_chain, ".foregroundStyle")
+                                  or _call_color(icon_chain, ".foregroundColor")
+                                  or _call_color(host_chain, ".foregroundStyle")
+                                  or _call_color(host_chain, ".foregroundColor")
+                                  or _call_color(host_chain, ".tint"))
+                        if colour is None:
+                            continue
+                        ratio = contrast_ratio_rgb(colour, icon_surface(icon_chain, host_chain))
+                        if ratio < 3.0:
+                            add("SWIFTUI_CONTROL_CONTRAST", "FAIL", anchor, source_label(icon_chain),
+                                f"control colour contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+
             # Other non-text controls: switch / slider tint, icon colour.
-            if TINT_CONTROL_RE.match(line) or ICON_RE.match(line):
+            if TINT_CONTROL_RE.match(line) or (ICON_RE.match(line) and i not in icon_done):
                 window = modifier_chain_window(lines, i, max_lines=40)
                 anchor = _first_src(window, lines)
                 if anchor is not None:
