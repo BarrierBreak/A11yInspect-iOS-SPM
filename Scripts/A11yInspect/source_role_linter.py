@@ -3866,6 +3866,7 @@ def check_swiftui_new_rules(files):
 #   SWIFTUI_FIELD_BORDER_CONTRAST  BB40062  a text field's drawn border under 3:1
 #   SWIFTUI_LOADING_CONTRAST       BB40064  a ProgressView tint under 3:1
 #   SWIFTUI_CONTROL_CONTRAST       BB40060  a Toggle/Slider tint or an icon colour under 3:1
+#   SWIFTUI_CONTROL_CONTRAST_OK    BB40061  the same colours at 3:1 or better (PASS)
 #   SWIFTUI_MODAL_NO_CONTROLS      BB40244  an .isModal view with nothing to operate
 #   SWIFTUI_MODAL_NO_ESCAPE        BB40115  an .isModal view with no dismiss button or escape action
 #   SWIFTUI_TAB_HIDDEN             BB40036  a TabView marked .accessibilityHidden(true)
@@ -4204,6 +4205,9 @@ def check_swiftui_batch2_rules(files):
                         if ratio < 3.0:
                             add("SWIFTUI_CONTROL_CONTRAST", "FAIL", anchor, source_label(icon_chain),
                                 f"control colour contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+                        else:
+                            add("SWIFTUI_CONTROL_CONTRAST_OK", "PASS", anchor, source_label(icon_chain),
+                                f"control colour contrast ratio {ratio:.2f}:1 meets the 3:1 minimum")
 
             # Other non-text controls: switch / slider tint, icon colour.
             if TINT_CONTROL_RE.match(line) or (ICON_RE.match(line) and i not in icon_done):
@@ -4219,6 +4223,9 @@ def check_swiftui_batch2_rules(files):
                         if ratio < 3.0:
                             add("SWIFTUI_CONTROL_CONTRAST", "FAIL", anchor, source_label(chain),
                                 f"control colour contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
+                        else:
+                            add("SWIFTUI_CONTROL_CONTRAST_OK", "PASS", anchor, source_label(chain),
+                                f"control colour contrast ratio {ratio:.2f}:1 meets the 3:1 minimum")
 
             # Tab control hidden from VoiceOver.
             if TAB_RE.match(line):
