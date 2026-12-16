@@ -4463,6 +4463,20 @@ def _src_in(window, lines=None):
     return None
 
 
+OWN_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"([^"]*)"')
+
+
+def _own_chain(window):
+    """The lines of a modifier chain that are outside every closure body, string literals kept,
+    so a Map's own label is not confused with its Marker("Store") or an annotation's label."""
+    own, depth = [], 0
+    for _, l in window:
+        if depth == 0:
+            own.append(l)
+        depth += l.count("{") - l.count("}")
+    return "\n".join(own)
+
+
 def check_swiftui_batch4_rules(files):
     findings = []
     for path in files:
@@ -4494,9 +4508,10 @@ def check_swiftui_batch4_rules(files):
                 chain0 = modifiers_at_depth_zero(window)
                 if HIDDEN_TRUE_RE.search(chain0):
                     continue  # hidden from VoiceOver — the hidden-content rules' finding
-                raw = "\n".join(l for _, l in window)
-                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(raw):
-                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, source_label(raw) or "Map",
+                own = _own_chain(window)
+                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(own):
+                    own_label = OWN_LABEL_RE.search(own)
+                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, own_label.group(1) if own_label else "Map",
                         "map has an .accessibilityLabel describing what it shows")
                 else:
                     add("SWIFTUI_MAP_NO_LABEL", "FAIL", anchor, "Map",
