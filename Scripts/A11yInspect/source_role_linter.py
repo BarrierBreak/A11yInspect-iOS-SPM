@@ -104,6 +104,7 @@ of a Fail, for the same reason.
 Usage:
     python3 source_role_linter.py <directory-or-file> [...]
 """
+import functools
 import json
 import re
 import sys
@@ -2780,6 +2781,7 @@ def check_swiftui_text_clipping(files):
 #
 #   SWIFTUI_HIDDEN_INTERACTIVE  Button/Toggle/Slider/... hidden — unreachable, a Fail
 #   SWIFTUI_HIDDEN_CONTENT      Text/Label/described Image hidden — may be right, a Validate
+#   SWIFTUI_TAB_HIDDEN          a segmented Picker hidden — a tab control, so a person confirms it
 #
 # Only a literal `true` counts; `.accessibilityHidden(someFlag)` is decided at runtime.
 
@@ -2791,6 +2793,7 @@ INTERACTIVE_VIEW_RE = re.compile(
 CONTENT_VIEW_RE = re.compile(r'^\s*(?:Text|Label|Image)\b')
 CONTAINER_VIEW_RE = re.compile(
     r'^\s*(?:VStack|HStack|ZStack|Group|Section|LazyVStack|LazyHStack|ScrollView|List|Form)\b')
+SEGMENTED_PICKER_RE = re.compile(r'\.pickerStyle\s*\(\s*(?:\.segmented|SegmentedPickerStyle\s*\(\s*\))\s*\)')
 ACCESSIBILITY_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*"([^"]*)"')
 
 
@@ -2812,6 +2815,108 @@ def modifiers_at_depth_zero(window_lines):
         elif depth == 0:
             out.append(ch)
     return "".join(out)
+
+
+# The tabs of a TabView or segmented Picker, read from its content closure, so that each hidden
+# tab is its own BB40036 row. Only what the source spells out is counted: tabs built by a
+# condition, or by a ForEach over data that is not written as literals here, are unknown.
+TAB_TITLE_RE = re.compile(r'\b(?:Text|Label)\s*\(\s*(?:verbatim:\s*)?"((?:\\.|[^"\\])*)"')
+TAB_INIT_TITLE_RE = re.compile(r'Tab\s*\(\s*"((?:\\.|[^"\\])*)"')
+TAB_UNKNOWN_RE = re.compile(r'(?:if|switch|for|let|var|Section|Group|TabSection|Divider)\b|#if')
+FOREACH_HEAD_RE = re.compile(r'ForEach\s*\(\s*(\[[^\]]*\]|[A-Za-z_]\w*)\s*(?:,\s*id:\s*\\\.self\s*)?\)')
+
+
+def _blank_strings_and_comments(text):
+    """`text` at the same length with comments and the insides of strings blanked."""
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|//[^\n]*', lambda m: " " * len(m.group(0)), text)
+
+
+def _content_closure(text, start=0):
+    """(open, close) of the first `{ ... }` from `start` that is outside any parentheses."""
+    mask, depth, opened = _blank_strings_and_comments(text), 0, None
+    for i in range(start, len(mask)):
+        c = mask[i]
+        if c == "{" and depth == 0 and opened is None:
+            opened = i
+        if c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+            if opened is not None and depth == 0:
+                return opened, i
+    return None
+
+
+def _statements(body):
+    """The views written one after another in a closure body, each with its modifiers."""
+    mask, depth, out = _blank_strings_and_comments(body).splitlines(), 0, []
+    for line, code in zip(body.splitlines(), mask):
+        if code.strip() or '"' in line.split("//")[0]:
+            if depth == 0 and not code.strip().startswith((".", "}", ")")) or not out:
+                out.append(line)
+            else:
+                out[-1] += "\n" + line
+        depth += sum(code.count(c) for c in "({[") - sum(code.count(c) for c in ")}]")
+    return [s.strip() for s in out]
+
+
+def _literal_strings(name_or_array, text):
+    """The strings of `["A", "B"]`, or of the one array in this file called by that name."""
+    if not name_or_array.startswith("["):
+        found = re.findall(r'\b(?:let|var)\s+' + name_or_array + r'\b[^=\n]*=\s*(\[[^\]]*\])', text)
+        if len(found) != 1 or len(re.findall(r'\b(?:let|var)\s+' + name_or_array + r'\b', text)) != 1:
+            return None
+        name_or_array = found[0]
+    inner = re.sub(r'//[^\n]*', '', name_or_array[1:-1])
+    if re.sub(r'"(?:\\.|[^"\\])*"|[\s,]', '', inner):
+        return None
+    return re.findall(r'"((?:\\.|[^"\\])*)"', inner) or None
+
+
+def tab_titles(construct, text):
+    """One title per tab ("" when it has none), or None when the tabs cannot be counted."""
+    is_picker = construct.lstrip().startswith("Picker")
+    closure = _content_closure(construct)
+    if closure is None:
+        return None
+    titles = []
+    for view in _statements(construct[closure[0] + 1:closure[1]]):
+        if TAB_UNKNOWN_RE.match(view):
+            return None
+        if view.startswith("ForEach"):
+            head, body = FOREACH_HEAD_RE.match(view), _content_closure(view)
+            names = _literal_strings(head.group(1), text) if head and is_picker and body else None
+            if names is None or len(_statements(re.sub(r'^\s*\w+\s+in\b', '', view[body[0] + 1:body[1]]))) != 1:
+                return None
+            titles += names
+            continue
+        if is_picker:
+            match = TAB_TITLE_RE.match(view) or ACCESSIBILITY_LABEL_RE.search(view)
+        elif re.match(r'Tab\b', view):
+            match = TAB_INIT_TITLE_RE.match(view)
+            label = re.search(r'\}\s*label:\s*', view)
+            if not match and label:
+                inner = _content_closure(view, label.end())
+                match = inner and TAB_TITLE_RE.search(view[inner[0]:inner[1]])
+        else:
+            item = re.search(r'\.tabItem\s*(?=\{)', view)
+            inner = item and _content_closure(view, item.end())
+            match = inner and TAB_TITLE_RE.search(view[inner[0]:inner[1]])
+        title = match.group(1) if match else ""
+        titles.append("" if "\\(" in title else title)
+    return titles or None
+
+
+def hidden_tab_rows(kind, window, text, where, name):
+    """(element, detail) for each hidden tab of the control in `window`; a single row for the
+    control itself when its tabs cannot be counted."""
+    after = "confirm a screen-reader user can switch tabs another way"
+    titles = tab_titles("\n".join(l for _, l in window), text)
+    if titles is None:
+        return [(name, f"tab control is {where} — {after}")]
+    return [(title or f"{kind} tab {n}",
+             f"{kind} tab {n} of {len(titles)} ({title or 'no title'}) is {where} — {after}")
+            for n, title in enumerate(titles, 1)]
 
 
 def check_swiftui_hidden_from_screen_reader(files):
@@ -2868,7 +2973,18 @@ def check_swiftui_hidden_from_screen_reader(files):
 
             where = ("marked .accessibilityHidden(true)" if own
                      else "inside a container marked .accessibilityHidden(true)")
-            if interactive:
+            if stripped.startswith("Picker") and SEGMENTED_PICKER_RE.search(modifiers_at_depth_zero(window)):
+                claimed.append((window[0][0], window[-1][0]))
+                for element, detail in hidden_tab_rows("segmented Picker", window, text, where, named):
+                    findings.append({
+                        "check": "SWIFTUI_TAB_HIDDEN",
+                        "severity": "VALIDATE",
+                        "file": path,
+                        "line": anchor + 1,
+                        "element": element,
+                        "detail": detail,
+                    })
+            elif interactive:
                 claimed.append((window[0][0], window[-1][0]))
                 findings.append({
                     "check": "SWIFTUI_HIDDEN_INTERACTIVE",
@@ -3654,13 +3770,14 @@ def check_swiftui_inline_link_colour(files):
 
 # MARK: - State trait, button, form label, custom action, pointer cancellation
 #
-# BB40277 / BB40001 / BB40034 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
+# BB40277 / BB40001 / BB40034 / BB40093 / BB40094 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
 # Every finding is anchored at the construct's `.srcLine()` and consumed by SourceRuleFindingsWorkflow.
 #
 #   SWIFTUI_NATIVE_STATE_OK          PASS      BB40277
 #   SWIFTUI_BUTTON_NOT_INTERACTIVE   VALIDATE  BB40001
 #   SWIFTUI_BUTTON_STATE_NOT_DEFINED FAIL      BB40079
 #   SWIFTUI_FIELD_NO_VISIBLE_LABEL   FAIL      BB40093
+#   SWIFTUI_FIELD_VISIBLE_LABEL      PASS      BB40094
 #   SWIFTUI_GESTURE_NO_CUSTOM_ACTION FAIL      BB40190
 #   SWIFTUI_GESTURE_CUSTOM_ACTION    PASS      BB40191
 #   SWIFTUI_TOUCH_DOWN_ACTION        FAIL      BB40136
@@ -3675,7 +3792,6 @@ COMPLEX_GESTURE_RE = re.compile(r'\b(?:DragGesture|MagnificationGesture|Rotation
 ZERO_DURATION_RE = re.compile(r'minimumDuration\s*:\s*0(?:\.0*)?\s*[,)]')
 ZERO_DISTANCE_RE = re.compile(r'minimumDistance\s*:\s*0(?:\.0*)?\s*[,)]')
 TOUCH_UP_RE = re.compile(r'\.onTapGesture\b|\bTapGesture\s*\(')
-PLACEHOLDER_FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(\s*"([^"]*)"')
 
 
 # XCTest-only rules, switched on by `--xctest`. Off (the default) the output is exactly what
@@ -3727,14 +3843,340 @@ def _chain_before(lines, i, max_back=12):
     return "\n".join(out)
 
 
-def _labelled_above(lines, i, max_back=8):
-    for j in range(i - 1, max(i - max_back, -1), -1):
-        st = lines[j].strip()
-        if re.match(r'(?:Text|Label)\s*\(', st) or st.startswith("LabeledContent"):
+FORM_FIELD_RE = re.compile(r'^\s*(TextField|SecureField|TextEditor|Toggle|Slider)\s*[\(\{]')
+FORM_CONTROL_RE = re.compile(
+    r'^\s*(?:TextField|SecureField|TextEditor|Toggle|Slider|Stepper|Picker|DatePicker|ColorPicker)\s*[\(\{]')
+# A field of the app's own: MyField(text: $email)
+OWN_FIELD_RE = re.compile(r'^\s*[A-Z]\w*\s*\(.*\b(?:text|value)\s*:\s*\$')
+VISIBLE_TEXT_RE = re.compile(r'\b(?:Text|Label)\s*\((?!\s*"")')
+
+
+def _code(line):
+    """The line without its string literals and trailing comment, so braces in them don't count."""
+    return re.sub(r'//.*', '', STRING_LITERAL_RE.sub('""', line))
+
+
+@functools.lru_cache(maxsize=200_000)
+def _net_depth(line):
+    code = _code(line)
+    return sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})")
+
+
+def _enclosing_opener(lines, i):
+    """Index of the line that opens the block line i sits directly in, or None."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        depth += _net_depth(lines[j])
+        if depth > 0:
+            return j
+    return None
+
+
+def _without_prose(text):
+    """The source with block comments emptied and multi-line strings shortened, line numbers
+    kept: neither is code, so a brace in one must not count."""
+    def blank(m):
+        # Every character str.splitlines() breaks at, not only a newline, or the lines shift.
+        breaks = "".join(c for c in m.group(0) if c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+        return ('"text"' if m.group(0).startswith('"') else "") + breaks
+    return re.sub(r'""".*?"""|(?m:^[ \t]*)/\*.*?\*/', blank, text, flags=re.S)
+
+
+def _view_block_end(lines, start):
+    depth = 0
+    for j in range(start, len(lines)):
+        depth += _net_depth(lines[j])
+        if depth <= 0:
+            return j
+    return len(lines) - 1
+
+
+def _is_row(lines, opener):
+    return opener is not None and re.match(r'\s*HStack\b', lines[opener]) is not None
+
+
+def _says_something(source):
+    """Whether the first string literal in `source` has words of its own, not only a value put
+    in with `\\(...)`: "Font size \\(n)" names a slider, "\\(n)" only shows its value."""
+    start = source.find('"')
+    if start < 0:
+        return False
+    k, words = start + 1, ""
+    while k < len(source) and source[k] != '"':
+        if source.startswith("\\(", k):
+            depth, k = 1, k + 2
+            while k < len(source) and depth:
+                depth += {"(": 1, ")": -1}.get(source[k], 0)
+                k += 1
+            continue
+        words += source[k]
+        k += 1
+    return re.search(r'[^\W\d_]', PRINTF_RE.sub("", words)) is not None
+
+
+PRINTF_RE = re.compile(r'%[-+0#]*\d*(?:\.\d+)?(?:l{0,2}[dufegxX]|@)')
+NUMERIC_VALUE_RE = re.compile(r'\b(?:Int|Double|Float)\s*\(|\.count\b|specifier:|format:|\.rounded\b|\.formatted\b')
+ON_OFF_RE = re.compile(r'\?\s*"(?:on|off|yes|no|enabled|disabled)"\s*:\s*"(?:on|off|yes|no|enabled|disabled)"', re.I)
+
+
+def _only_a_value(source):
+    """Whether the Text in `source` shows a number or a state ("50%", "12/280", On/Off) and so
+    does not say what the field beside it is. Anything unclear is taken for a label."""
+    m = re.search(r'\b(?:Text|Label)\s*\(', source)
+    if not m:
+        return False
+    args, depth = source[m.end():], 1
+    for k, c in enumerate(STRING_LITERAL_RE.sub(lambda s: "x" * len(s.group(0)), args)):
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if depth == 0:
+            args = args[:k]
+            break
+    if ON_OFF_RE.search(args):
+        return True
+    if '"' not in args:
+        return re.search(r',\s*format:|\.formatted\b', args) is not None
+    if _says_something(args):
+        return False
+    return "\\(" not in args or NUMERIC_VALUE_RE.search(args) is not None or "%" in args
+
+
+def _names_something(block):
+    """Whether the lines of a block show text that could name a field: not a value, and not the
+    title of a button in it."""
+    k = 0
+    while k < len(block):
+        if re.match(r'\s*(?:Button|Link|NavigationLink|Menu)\s*[\(\{]', block[k]):
+            k = _view_block_end(block, k) + 1
+            while k < len(block) and re.match(r'\s*\}?\s*label:', block[k]):
+                k = _view_block_end(block, k) + 1
+            continue
+        if not block[k].strip().startswith("//") and VISIBLE_TEXT_RE.search(block[k]) \
+                and not _only_a_value("\n".join(block[k:_view_block_end(block, k) + 1])):
             return True
-        if st == "}" or NATIVE_CONTROL_RE.match(lines[j]):
-            return False
+        k += 1
     return False
+
+
+def _is_text_group(block):
+    """Whether a block holds nothing but text: a title with a subtitle under it."""
+    inner, k, found = block[1:-1], 0, False
+    while k < len(inner):
+        st = inner[k].strip()
+        if st.startswith("Text"):
+            found = True
+        elif st and not st.startswith((".", "//")):
+            return False
+        k = _view_block_end(inner, k) + 1
+    return found and _names_something(inner)
+
+
+BRANCH_RE = re.compile(r'(?:\}\s*else\b.*\{|case\b.*:|default\s*:)\s*$')
+OWN_ROW_TITLE_RE = re.compile(
+    r'([A-Z]\w*)\s*\(\s*(?:"[^"]+"|(?:.*?[\s,(])?(?:title|label|name|text)\s*:\s*"[^"]+")')
+CONTROL_TYPE_TITLES = {"text editor", "texteditor", "slider", "sliders", "toggle", "toggles"}
+
+
+def _stays_in_the_stack(lines, j, i):
+    """Whether the Text at line j of a ZStack is still seen once the field at line i is filled
+    in: it is moved out of the way, or the field is moved down to leave room for it."""
+    text = "\n".join(lines[j:i])
+    if re.search(r'\.opacity\s*\([^)\n]*\.isEmpty\s*\?\s*(?!0\b)[\d.]+\s*:\s*0(?:\.0)?\s*\)', text):
+        return False
+    if re.search(r'\.(?:offset|position)\s*\(', text) \
+            or re.search(r'\.padding\s*\(\s*\.(?:top|bottom)\s*,[^)\n]*\?', text):
+        return True
+    below = re.search(r'\.padding\s*\(\s*\.top\s*,\s*(\d+)',
+                      modifiers_at_depth_zero(modifier_chain_window(lines, i, max_lines=60)))
+    return below is not None and int(below.group(1)) >= 14 \
+        and re.search(r'\.padding\s*\(\s*(?:\)|\d|\.(?:top|vertical|all)\b|\[)', text) is None
+
+
+def _labelled_above(lines, i, name="", max_back=8):
+    """Whether a text label is on screen before the field at line i: a sibling written above or
+    beside it, a row of text above it, LabeledContent, or the title of a Section holding
+    nothing else to fill in, when that title says what the field is called. Follows the view
+    structure, so a label belonging to another field, or a placeholder laid over this one in a
+    ZStack, does not count."""
+    text_input = re.match(r'\s*(?:TextField|SecureField)\b', lines[i]) is not None
+    parent = _enclosing_opener(lines, i)
+    j, visited = i - 1, 0
+    while j >= 0 and visited < max_back:
+        line, st = lines[j], lines[j].strip()
+        if st == "" or st.startswith("//"):
+            j -= 1
+            continue
+        visited += 1
+        if j != parent and parent is not None and BRANCH_RE.match(st):
+            j = parent  # the other branch is never on screen together with this one
+        if j == parent:
+            line, st = lines[j], lines[j].strip()
+            if st.startswith("LabeledContent"):
+                return True
+            if st.startswith("Section"):
+                block = lines[j:_view_block_end(lines, j) + 1]
+                titled = re.match(r'\s*Section\s*\(\s*(?:header\s*:\s*Text\s*\(\s*)?"([^"]+)"', "\n".join(block)) \
+                    or re.search(r'header:\s*\{\s*(?:Text|Label)\s*\(\s*"([^"]+)"', "\n".join(block))
+                if not titled or sum(1 for l in block if FORM_CONTROL_RE.match(l)) != 1:
+                    return False
+                # "Invalid" over an email field is a heading, not its label.
+                title, name = titled.group(1).lower(), name.lower()
+                if re.match(r'\s*(?:TextEditor|Slider)\b', lines[i]):
+                    # Neither shows a name of its own to compare with; "Slider" only says what it is.
+                    return title.strip() not in CONTROL_TYPE_TITLES
+                if text_input and re.search(r'@|://|\d{3}', name):
+                    return True  # an example of what to type, not another name
+                return not text_input if name == "" else name in title or title in name
+            # A row of the app's own, given its title: SettingRow(title: "Wi-Fi") { Toggle… }
+            own_row = OWN_ROW_TITLE_RE.match(st)
+            if own_row and (not text_input or (
+                    re.search(r'(?:Row|Field)$', own_row.group(1))
+                    and sum(1 for l in lines[j:_view_block_end(lines, j) + 1] if FORM_CONTROL_RE.match(l)) == 1)):
+                return True
+            if re.match(r'(?:(?:private|public|static|fileprivate|internal)\s+)*(?:var|func|struct)\b|@ViewBuilder', st):
+                return False
+            parent = _enclosing_opener(lines, j)
+            j -= 1
+            continue
+        if _net_depth(line) < 0:
+            # The end of something written over several lines: step over it as one sibling.
+            depth, k = _net_depth(line), j
+            while depth < 0 and k > 0:
+                k -= 1
+                depth += _net_depth(lines[k])
+            block = lines[k:j + 1]
+            opener = lines[k].strip()
+            j = k - 1
+            if opener.startswith("."):
+                continue  # a modifier of the sibling above
+            if any(FORM_CONTROL_RE.match(l) or OWN_FIELD_RE.match(l) for l in block):
+                return False  # what is above belongs to that field
+            if re.match(r'(?:if|switch)\b', opener):
+                continue  # not always there, so neither a label nor the end of the search
+            if NATIVE_CONTROL_RE.match(lines[k]):
+                if _is_row(lines, parent):
+                    continue  # a button in the same row does not take the label away
+                return False
+            if re.match(r'Text\s*\(|Label\s*[\(\{]', opener):
+                if _only_a_value("\n".join(block)):
+                    continue
+                return True
+            if opener.startswith("HStack") or (re.match(r'[VZ]Stack', opener) and _is_row(lines, parent)):
+                if _names_something(block):
+                    return True
+                if any(_only_a_value(l) for l in block):
+                    continue
+            if opener.startswith("VStack") and _is_text_group(block):
+                return True
+            if not st.startswith("}"):
+                continue  # a shape or image written over several lines
+            return False
+        if FORM_CONTROL_RE.match(line) or OWN_FIELD_RE.match(line):
+            return False
+        if NATIVE_CONTROL_RE.match(line):
+            if not _is_row(lines, parent):
+                return False
+            j -= 1
+            continue
+        if re.match(r'(?:Text|Label)\s*\((?!\s*"")|Label\s*\{', st) and not _only_a_value(line):
+            # Directly in a ZStack it is drawn over the field: a placeholder, gone once you type.
+            # Moved out of the way, it is a floating label and stays.
+            if parent is None or not lines[parent].strip().startswith("ZStack"):
+                return True
+            return _stays_in_the_stack(lines, j, i)
+        j -= 1
+    return False
+
+
+def _labelled_after(lines, window_end, parent):
+    """Whether the next thing in the same row is text — a switch with its label to the right."""
+    if not _is_row(lines, parent):
+        return False
+    for j in range(window_end + 1, len(lines)):
+        st = lines[j].strip()
+        if st == "" or st.startswith("//"):
+            continue
+        if re.match(r'(?:Text|Label)\s*\((?!\s*"")', st):
+            return not _only_a_value("\n".join(lines[j:_view_block_end(lines, j) + 1]))
+        if st.startswith("VStack"):
+            block = lines[j:_view_block_end(lines, j) + 1]
+            return _names_something(block) \
+                and not any(FORM_CONTROL_RE.match(l) for l in block)
+        return False
+    return False
+
+
+def _captioned_below(lines, window_end):
+    """Whether the next thing after a slider is text that names it, and not the label of a
+    field that follows."""
+    def next_code(j):
+        while j < len(lines) and (lines[j].strip() == "" or lines[j].strip().startswith("//")):
+            j += 1
+        return j
+    j = next_code(window_end + 1)
+    if j >= len(lines) or not re.match(r'\s*(?:Text|Label)\s*\(', lines[j]):
+        return False
+    end = _view_block_end(lines, j)
+    if not _says_something("\n".join(lines[j:end + 1])):
+        return False
+    after = next_code(end + 1)
+    while after < len(lines) and lines[after].strip().startswith("."):
+        after = next_code(_view_block_end(lines, after) + 1)
+    return after >= len(lines) or not FORM_CONTROL_RE.match(lines[after])
+
+
+def _labels_hidden_around(lines, i):
+    """Whether a view around line i hides the labels of all controls in it with .labelsHidden()."""
+    j = _enclosing_opener(lines, i)
+    while j is not None and not re.match(
+            r'\s*(?:@\w+\s+)*(?:(?:private|public|static|fileprivate|internal)\s+)*(?:var|func|struct)\b', lines[j]):
+        window = modifier_chain_window(lines, j, max_lines=len(lines))
+        if re.search(r'\.labelsHidden\s*\(\s*\)', modifiers_at_depth_zero(window)):
+            return True
+        j = _enclosing_opener(lines, j)
+    return False
+
+
+def _own_src(window, lines):
+    """The .srcLine() on the control itself, not one on a field inside its sheet or label."""
+    depth = 0
+    for idx, l in window:
+        closers = re.match(r'\s*([)}\s]*)', l).group(1)
+        if SRC_LINE_CALL_RE.search(l) and depth - sum(closers.count(c) for c in ")}") <= 0:
+            return idx
+        depth += _net_depth(l)
+    return window[0][0] if window and not _file_tags_itself(lines) else None
+
+
+def _draws_no_text(head, whole):
+    """Whether a Toggle's label is an icon, or a view of the app's own: no text to read here."""
+    if re.search(r'\.labelStyle\s*\(\s*(?:\.iconOnly\b|IconOnlyLabelStyle\b)', whole):
+        return True
+    shown = re.sub(r'\.accessibility\w+\s*\(\s*Text\s*\(', "(", whole)
+    return re.match(r'\s*Toggle\s*(?:\(\s*isOn\b|\{)', head) is not None and not VISIBLE_TEXT_RE.search(shown)
+
+
+def _missing_visible_label(lines, i, kind, window, name=""):
+    """Why the form field at line i, called `name`, has no label people can see, or None when
+    it has one."""
+    if kind == "Toggle":
+        # A Toggle draws its own label unless that is hidden or empty.
+        if re.search(r'\.labelsHidden\s*\(\s*\)', modifiers_at_depth_zero(window)) or _labels_hidden_around(lines, i):
+            reason = "Toggle's label is hidden with .labelsHidden(), and it"
+        elif re.match(r'\s*Toggle\s*\(\s*"\s*"\s*,', "\n".join(l for _, l in window)):
+            reason = "Toggle's label is empty, and it"
+        else:
+            return None
+        if _labelled_after(lines, window[-1][0], _enclosing_opener(lines, i)):
+            return None
+    elif kind == "Slider":
+        reason = "Slider does not show its own label on iOS, and it"
+        if _captioned_below(lines, window[-1][0]):
+            return None
+    else:
+        reason = kind
+    if _labelled_above(lines, i, name):
+        return None
+    return f"{reason} has no visible text label above or beside it"
 
 
 # MARK: - BB40079 for SwiftUI: disabled state of a button not defined
@@ -4401,6 +4843,7 @@ def check_swiftui_new_rules(files):
         if "import SwiftUI" not in text:
             continue
         lines = text.splitlines()
+        code_lines = _without_prose(text).splitlines()
         seen = set()
 
         def add(check, severity, anchor, element, detail):
@@ -4414,6 +4857,29 @@ def check_swiftui_new_rules(files):
         for i, line in enumerate(lines):
             if line.strip().startswith("//"):
                 continue
+
+            m = FORM_FIELD_RE.match(line)
+            if m:
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _own_src(window, lines)
+                if anchor is not None:
+                    whole = "\n".join(l for _, l in window)
+                    head = line
+                    if line.rstrip().endswith("(") and i + 1 < len(lines):
+                        head += lines[i + 1].strip()  # the title is on the next line
+                    own = QUOTED_LABEL_RE.search(head) or ACCESSIBILITY_LABEL_RE.search(whole) \
+                        or re.search(r'\b(?:Text|Label)\s*\(\s*"([^"]+)"', whole)
+                    name = own.group(1) if own else ""
+                    # An .accessibilityLabel names the field for VoiceOver only, so it does not
+                    # count as a visible label, and neither does a placeholder.
+                    problem = _missing_visible_label(code_lines, i, m.group(1), window, name)
+                    if problem:
+                        add("SWIFTUI_FIELD_NO_VISIBLE_LABEL", "FAIL", anchor, name, problem)
+                    elif m.group(1) != "Toggle" or not _draws_no_text(head, whole):
+                        # A Toggle whose label closure has no text in it (an icon, a view of the
+                        # app's own) cannot be called labelled from here, so it gets no row.
+                        add("SWIFTUI_FIELD_VISIBLE_LABEL", "PASS", anchor, name,
+                            f"{m.group(1)} has a visible text label")
 
             m = NATIVE_CONTROL_RE.match(line)
             if m:
@@ -4439,16 +4905,6 @@ def check_swiftui_new_rules(files):
                             not re.search(r'\.allowsHitTesting\s*\(\s*false', chain):
                         add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, name,
                             "button action runs when the touch is released, so it can be cancelled")
-
-                if kind in ("TextField", "SecureField"):
-                    pm = PLACEHOLDER_FIELD_RE.match(line)
-                    window2 = modifier_chain_window(lines, i, max_lines=60)
-                    anchor2 = _first_src(window2, lines)
-                    if pm and pm.group(2) and anchor2 is not None:
-                        chain2 = "\n".join(l for _, l in window2)
-                        if not re.search(r'\.accessibilityLabel\s*\(', chain2) and not _labelled_above(lines, i):
-                            add("SWIFTUI_PLACEHOLDER_ONLY_FIELD", "FAIL", anchor2, pm.group(2),
-                                f"placeholder '{pm.group(2)}' is the only name for this field — no visible label")
                 continue
 
             if TOUCH_UP_RE.search(line):
@@ -4492,14 +4948,14 @@ def check_swiftui_new_rules(files):
 
 # MARK: - Batch 2: error message, non-text contrast, modal, tab control, screen title
 #
-#   SWIFTUI_ERROR_NOT_ANNOUNCED    BB40095  error wording hidden from VoiceOver beside a field
+#   SWIFTUI_ERROR_NOT_ANNOUNCED    BB40095  see the BB40095 section below
 #   SWIFTUI_FIELD_BORDER_CONTRAST  BB40062  a text field's drawn border under 3:1
 #   SWIFTUI_LOADING_CONTRAST       BB40064  a ProgressView tint under 3:1
 #   SWIFTUI_CONTROL_CONTRAST       BB40060  a Toggle/Slider tint or an icon colour under 3:1
 #   SWIFTUI_CONTROL_CONTRAST_OK    BB40061  the same colours at 3:1 or better (PASS)
 #   SWIFTUI_MODAL_NO_CONTROLS      BB40244  an .isModal view with nothing to operate
 #   SWIFTUI_MODAL_NO_ESCAPE        BB40115  an .isModal view with no dismiss button or escape action
-#   SWIFTUI_TAB_HIDDEN             BB40036  a TabView marked .accessibilityHidden(true)
+#   SWIFTUI_TAB_HIDDEN             BB40036  each tab of a TabView marked .accessibilityHidden(true)
 #   SWIFTUI_SCREEN_TITLE           BB40099  a screen that declares .navigationTitle
 #
 # Contrast is judged only for colours written as Color(hex:) or a few system names, against the
@@ -4510,28 +4966,849 @@ TEXT_CALL_RE = re.compile(r'^\s*Text\s*\(\s*"([^"]*)"')
 TEXT_VAR_RE = re.compile(r'^\s*Text\s*\(\s*([A-Za-z_]\w*)\s*\)')
 
 
-def error_wording_of(line, text):
-    """The error wording a `Text(...)` line shows, or None. A literal is its own wording; a
-    variable counts as an error only when it starts out holding error wording
-    (`@State var emailError = "Invalid email"`), so a field that starts valid has no error."""
-    tm = TEXT_CALL_RE.match(line)
-    if tm:
-        return tm.group(1) if ERROR_WORDING_RE.search(tm.group(1)) else None
-    vm = TEXT_VAR_RE.match(line)
-    if vm:
-        init = re.search(r'\bvar\s+' + re.escape(vm.group(1)) + r'\s*(?::\s*String)?\s*=\s*"([^"]*)"', text)
-        if init and ERROR_WORDING_RE.search(init.group(1)):
-            return init.group(1)
+# MARK: - BB40095: an error message that is never announced
+#
+#   SWIFTUI_ERROR_NOT_ANNOUNCED   BB40095  error text beside a field that is hidden from VoiceOver,
+#                                          or that appears later with nothing announcing it
+#   UIKIT_ERROR_NOT_ANNOUNCED     BB40095  an error label filled in or shown by code that announces
+#                                          nothing (hidden labels are judged on the live screen)
+#
+# An error is announced when its text is posted to VoiceOver, when VoiceOver focus is moved, when
+# the text is a live region, or when the field itself says it. A post that cannot be tied to one
+# error counts for all of them; a post of one error counts for that one only.
+
+ERROR_PHRASE_RE = re.compile(
+    r"\b(?:errors?|invalid|required|must|cannot|can['’]t|failed|incorrect|wrong|missing|expired|mismatch|not valid|"
+    r"(?:do|does|did)(?: not|n['’]t) match|not (?:found|recogni[sz]ed|available|allowed)|already (?:in use|taken|registered|exists)|"
+    r"too (?:short|long|weak)|(?:enter|provide|choose|select) a valid)\b", re.IGNORECASE)
+ERROR_NAME_RE = re.compile(r'(?:error|invalid)(?!Color|Colour|Font|Style|Icon|Image|View\b|Count|Code)|validationMessage', re.IGNORECASE)
+# Words that state a rule as often as an error ("Password must be 8 characters"), and captions
+# that only mark a field as required.
+WEAK_ERROR_RE = re.compile(r"\b(?:required|must|cannot|can['’]t|missing|expired)\b", re.IGNORECASE)
+REQUIRED_CAPTION_RE = re.compile(r'^\W*required\W*$|\(\s*required\s*\)|\*\s*required\b', re.IGNORECASE)
+ERROR_CONDITION_RE = re.compile(r'error|valid|fail|wrong|incorrect|mismatch|missing|expired|submit|attempt|tapped|touched|'
+                                r'warning|problem|message|isEmpty|!=|\.count\s*<', re.IGNORECASE)
+ALERT_RE = re.compile(r'\.(?:alert|confirmationDialog|actionSheet)\s*\(')
+ERROR_TEXT_RE = re.compile(r'^\s*(?:Text|Label)\s*\(\s*(?:verbatim:\s*)?(.*)$')
+ERROR_FIELD_RE = re.compile(r'^\s*(?:(?:[HVZ]Stack|Group|Section)\s*(?:\([^(){}]*\)\s*)?\{\s*)?(?:[A-Z]\w*(?:TextField|SecureField)|TextField|SecureField|TextEditor|Toggle|Picker|DatePicker|'
+                            r'MultiDatePicker|ColorPicker|PhotosPicker|Stepper|Slider)\s*[\(\{]')
+# Views that take a binding and are not form fields.
+NOT_A_FIELD_RE = re.compile(r'^(?:TabView|List|Table|ForEach|Group|Section|Form|DisclosureGroup|OutlineGroup|ScrollView|ScrollViewReader|'
+                            r'Navigation\w*|(?:Filter|Sort)\w*|\w*(?:Sheet|Tab|TabBar|Tabs|Toolbar|Navigation|Sidebar|SideMenu|Map|Player|Carousel|Pager|'
+                            r'Header|Banner|Alert|Toast|Screen|Page|Web|Chart|(?<=\w)Image|Container)(?:View)?)$')
+# A slider that shows or moves playback.
+PLAYBACK_RE = re.compile(r'\$(?:\w+\.)*\w*(?:position|progress|currentTime|elapsed|playback|volume|seek|scrub)\w*', re.IGNORECASE)
+_BOUND = r'(?:(?:self\.)?\$(?!\w*(?:[pP]resented|[eE]xpanded|[sS]how|[eE]rror|[fF]ocus|[tT]ab\b))\w|(?:SwiftUI\.)?Binding\s*(?:<[^>()]*>)?\s*\()'
+FIELD_BINDING_RE = re.compile(r'^\s*' + _BOUND + r'|\b(?!isPresented|isExpanded|isShow|isActive|is(?:Loading|Refreshing|Playing|Paused|Muted|Recording|Open|Visible)\b|currentIndex\b|show|path\b|column|scroll|offset|page(?![a-z])|tab(?![a-z])|error|message|alert|focus)'
+                              r'\w+\s*:\s*' + _BOUND)
+# In a view called a field, a binding of any name but an error's or a flag's is its value.
+NAMED_FIELD_RE = re.compile(r'(?:Field|Input|Box|Editor|Entry)$')
+NAMED_BINDING_RE = re.compile(r'\b(?!isPresented|isExpanded|isShow|isActive|show|error|alert|focus)\w+\s*:\s*' + _BOUND)
+# State that picks what a screen shows, not an answer in a form.
+VIEW_STATE_RE = r'(?!\w*(?:[tT]ab|[pP]age|[fF]ilter|[sS]ort|[cC]ategory|[sS]egment|[sS]creen|[sS]ection|[iI]ndex|[sS]tep|[vV]iewMode|[mM]onth|[wW]eek|[yY]ear|[zZ]oom|[sS]cale|[rR]oute|[eE]xpanded|[sS]how\w*|[pP]resented)\b)'
+TAP_TICK_RE = re.compile(r'\.toggle\s*\(|(?:\.|\b)(?:insert|remove)\s*\(|(?<![\w.])(?:self\.)?' + VIEW_STATE_RE + r'[a-z][\w.]*\s*=(?!=)')
+CHOICE_ROW_RE = re.compile(r'Radio|Check|Consent|Choice|Option|Answer|Agree|Terms')
+CHECKBOX_NAME_RE = re.compile(r'"checkmark\.square(?:\.fill)?"|"[^"\n]*(?:check_?box|radio_?button)[^"\n]*"', re.IGNORECASE)
+
+
+def _draws_checkbox(code):
+    """Whether the code draws a box or circle both ticked and empty: a checkbox or radio button
+    made from a button or image. One symbol alone is an icon."""
+    if CHECKBOX_NAME_RE.search(code):
+        return True
+    names = set(re.findall(r'"([a-z][a-z.]*)"', code))
+    return any(shape in names and names & {shape + ".fill", shape + ".inset.filled", "checkmark." + shape, "checkmark." + shape + ".fill",
+                                           "large" + shape + ".fill." + shape} for shape in ("square", "circle"))
+
+ERROR_STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+ANNOUNCE_CALL_RE = re.compile(
+    r'\bUIAccessibility\.post\s*\(|\bUIAccessibilityPostNotification\s*\(|\bAccessibilityNotification\.\w+\s*\(|\b\w*[Aa]nnounce\w*\s*\(')
+LIVE_TRAIT_RE = re.compile(r'\.updatesFrequently\b')
+VO_FOCUS_RE = re.compile(r'\.accessibilityFocused\s*\(|@AccessibilityFocusState\b')
+
+
+def _err_args(text, start):
+    """The argument text of the call whose `(` is just before `start`."""
+    depth, k, quoted = 1, start, False
+    while k < len(text):
+        c = text[k]
+        if quoted:
+            if c == "\\":
+                k += 1
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:k]
+        k += 1
+    return text[start:]
+
+
+def _err_without_comments(text):
+    """The source with its comments emptied, at the same line numbers."""
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/',
+                  lambda m: m.group(0) if m.group(0).startswith('"') else "\n" * m.group(0).count("\n"), text, flags=re.S)
+
+
+_SCANNED = {}
+
+
+def _scanned_code(files):
+    """Every scanned file without its comments, as (path, code), and the names of the functions
+    that post one of their own parameters to VoiceOver."""
+    key = tuple(files)
+    if key not in _SCANNED:
+        _SCANNED.clear()
+        code = [(p, _err_without_comments(p.read_text(encoding="utf-8", errors="ignore"))) for p in files]
+        helpers = set()
+        for _, text in code:
+            _announced_texts(text, found=helpers)
+        _SCANNED[key] = (code, helpers)
+    return _SCANNED[key]
+
+
+def _braced(text, start):
+    """The text of the block whose `{` is just before `start`."""
+    depth = 1
+    for m in re.compile(r'"(?:\\.|[^"\\\n])*"|[{}]').finditer(text, start):
+        depth += {"{": 1, "}": -1}.get(m.group(0), 0)
+        if depth == 0:
+            return text[start:m.start()]
+    return text[start:]
+
+
+def _source_of(name, files, kinds="class|struct|actor|extension|func"):
+    """The bodies of every type, extension or function called `name` in the scanned files."""
+    out = []
+    for _, code in _scanned_code(files)[0]:
+        if name in code:
+            for m in re.finditer(r'\b(?:' + kinds + r')\s+' + re.escape(name) + r'\b[^{}]*\{', code):
+                out.append(_braced(code, m.end()))
+    return "\n".join(out)
+
+
+def _is_silent(name, files):
+    """Whether the source of `name` was scanned and tells VoiceOver nothing."""
+    body = _source_of(name, files)
+    return bool(body) and not any(r.search(body) for r in (ANNOUNCE_CALL_RE, LIVE_TRAIT_RE, VO_FOCUS_RE))
+
+
+def _announced_texts(code, known=(), found=None):
+    """What the code posts to VoiceOver, one string of source per post. A post of a function's own
+    parameter stands for whatever that function is called with. `known` names such functions
+    declared elsewhere; `found` collects the ones declared here."""
+    posts, helpers = [], {}
+    funcs = [(m.start(), m.group(1), set(re.findall(r'(\w+)\s*:', m.group(2))))
+             for m in re.finditer(r'\bfunc\s+(\w+)\s*\(([^)]*)\)', code)]
+    for m in ANNOUNCE_CALL_RE.finditer(code):
+        if re.search(r'\bfunc\s+$', code[:m.start()][-12:]):
+            continue
+        args = _err_args(code, m.end())
+        if "UIAccessibility" in m.group(0):
+            if re.search(r'pageScrolled', args):
+                continue
+            am = re.search(r'\bargument\s*:\s*(.*)$', args, re.S)
+            args = am.group(1).strip() if am else args.split(",")[-1].strip()
+            if args == "nil":
+                continue
+        owner = next((f for f in reversed(funcs) if f[0] < m.start()), None)
+        first = re.match(r'\w+', args)
+        if owner and first and first.group(0) in owner[2]:
+            helpers[owner[1]] = args
+            continue
+        posts.append(args)
+    if found is not None:
+        found |= set(helpers)
+        return posts
+    for name in set(helpers) | (set(known) - {f[1] for f in funcs}):
+        calls = [_err_args(code, m.end()) for m in re.finditer(r'(?<!func )\b' + re.escape(name) + r'\s*\(', code)]
+        # Called from somewhere else: what it speaks is unknown, so it counts for every error.
+        posts += calls or ([helpers[name]] if name in helpers else [])
+    return posts
+
+
+def _is_announced(name, wording, posts, others):
+    """Whether one of `posts` speaks the error held in `name` (a variable or label)."""
+    for post in posts:
+        if name and re.search(r'\b' + re.escape(name) + r'\b', post):
+            return True
+        if wording and wording in post:
+            return True
+        if not any(re.search(r'\b' + re.escape(o) + r'\b', post) for o in others if o != name):
+            return True
+    return False
+
+
+def _opener_above(lines, i):
+    """Index of the line opening the block line i sits in, or None."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        code = re.sub(r'//.*', '', ERROR_STRING_RE.sub('""', lines[j]))
+        depth += sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})")
+        if depth > 0:
+            return j
     return None
 
 
-def error_is_announced(line, text):
-    """Whether the error variable on a `Text(var)` line is spoken by an announcement."""
-    vm = TEXT_VAR_RE.match(line)
-    if not vm:
+def _blocks_above(lines, i):
+    """The lines opening the blocks line i sits in, innermost first, up to its property."""
+    j = _opener_above(lines, i)
+    while j is not None and not re.search(r'\b(?:var|func|struct)\s+\w', lines[j]):
+        yield j
+        j = _opener_above(lines, j)
+
+
+def _is_if(line):
+    return re.match(r'\s*(?:\}\s*else\s+)?if\b', line) is not None and "#available" not in line
+
+
+def _is_field(lines, k):
+    """Whether a form control starts at line k: a control of SwiftUI's own, a view of the app's
+    that is given a value to edit, a checkbox made from a button, or a menu that sets a value."""
+    if ERROR_FIELD_RE.match(lines[k]):
+        near = "\n".join(lines[k:k + 3])
+        return not (re.match(r'\s*Slider\b', near) and PLAYBACK_RE.search(near)
+                    or re.match(r'\s*Picker\b', near) and re.search(r'selection\s*:\s*\$(?:\w+\.)*\w*(?:filter|sort)', near, re.I))
+    if re.match(r'\s*\.(?:fileImporter|photosPicker)\s*\(', lines[k]):
+        return True  # an upload button
+    m = re.match(r'\s*(?:[A-Z]\w*\.)?([A-Z]\w*)(?:<[^()>]*>)?\s*([({])', lines[k])
+    if not m or NOT_A_FIELD_RE.match(m.group(1)):
         return False
-    name = re.escape(vm.group(1))
-    return bool(re.search(r'(?:\b\w*[Aa]nnounce\w*|UIAccessibility\.post)\s*\([^)]*\b' + name + r'\b', text))
+    near = "\n".join(lines[k:k + 25])
+    if m.group(1) in ("Button", "Menu"):
+        block = "\n".join(lines[k:min(_close_of(lines, k), k + 25) + 1])
+        if m.group(1) == "Menu":
+            # Sorting, filtering, reloading and clearing a list set no form value.
+            block = re.sub(r'\b(?:\w+\.)*(?:\w*(?:sort|filter)\w*|order(?:By)?|layout|viewMode)\s*=(?!=)|'
+                           r'[\w.]+\s*=\s*(?:(?:try[?!]?\s+)?await\b|\[\s*\]|nil\b)', '', block, flags=re.I)
+            return re.search(r'\b(?:self\.)?\w+(?:\.\w+)*\s*=(?!=)\s*[^=]', re.sub(r'\b(?:let|var)\s+\w+\s*=|\w*(?:show|present)\w*\s*=|=\s*(?:true|false)\b', '', block, flags=re.I)) is not None
+        if _is_choice_button(lines, k, block):
+            return True
+        return _draws_checkbox(block) and re.search(r'\.toggle\s*\(|\?|(?:\.|\b)(?:insert|remove)\s*\(|\w\s*=(?!=)', block) is not None
+    name = m.group(1)
+    if name in ("Image", "Label", "HStack", "VStack", "ZStack"):
+        chain = "\n".join(l for _, l in modifier_chain_window(lines, k, max_lines=40))
+        own = re.search(r'\.onTapGesture\b', modifiers_at_depth_zero([(0, chain)]))
+        tap = own and re.search(r'\.onTapGesture\s*(?:\([^)]*\)\s*)?\{', chain[chain.rindex(".onTapGesture"):])
+        if not tap:
+            return False
+        done = _braced(chain, chain.rindex(".onTapGesture") + tap.end())
+        return (_draws_checkbox(chain) and "?" in chain and TAP_TICK_RE.search(done) is not None) or _is_choice(done, chain)
+    if m.group(2) != "(":
+        return False
+    args = _err_args(near, m.end())
+    if re.search(r'(?:Row|Cell|Card|Item)(?:View)?$', name):
+        # A row given its whole model, from `ForEach($items) { $item in`.
+        for model in re.findall(r'\{\s*\$(\w+)\s+in\b', "\n".join(lines[max(0, k - 10):k + 1])):
+            args = re.sub(r'(?:\w+\s*:\s*)?\$' + model + r'\b(?!\.)', '', args)
+    if FIELD_BINDING_RE.search(args) or (NAMED_FIELD_RE.search(name) and NAMED_BINDING_RE.search(args)):
+        return True
+    # A checkbox or radio row told its state and what to do when tapped.
+    if re.search(r'\b(?:isChecked|checked|isOn)\s*:', args) or (CHOICE_ROW_RE.search(name) and re.search(r'\b(?:isSelected|selected)\s*:', args)):
+        block = "\n".join(lines[k:min(_close_of(lines, k), k + 25) + 1])
+        return any(TAP_TICK_RE.search(_braced(block, b.end())) for b in re.finditer(r'\{', block))
+    return False
+
+
+def _is_choice(action, whole):
+    """Whether `action` sets a value that `whole` also draws as the chosen one: a star up to the
+    rating, a ticked row."""
+    for v in re.finditer(r'(?<![\w.])(?:self\.)?(' + VIEW_STATE_RE + r'[a-z][\w.]*)\s*=(?!=)\s*(?!true\b|false\b|nil\b)', action):
+        name = re.escape(v.group(1))
+        # With no tick or star, `chosen == item` is as likely a tab bar or a filter.
+        if re.search(r'"(?:checkmark|star)\b|\b\w*(?:Radio|Check[bB]ox)\w*\s*\(', whole) is None and not _draws_checkbox(whole):
+            continue
+        if re.search(r'(?<![\w.])(?:self\.)?' + name + r'\s*(?:==|<=?|>=?)|(?:==|<=?|>=?)\s*(?:self\.)?' + name + r'\b(?!\s*\()', whole):
+            return True
+    return False
+
+
+def _is_choice_button(lines, k, block):
+    whole = "\n".join(l for _, l in modifier_chain_window(lines, k, max_lines=40))
+    if _is_choice(block, whole):
+        return True
+    step = re.search(r'(?<![\w.])(?:self\.)?(' + VIEW_STATE_RE + r'[a-z][\w.]*)\s*([+-])=\s*1\b', block)
+    other = step and re.compile(r'(?<![\w.])(?:self\.)?' + re.escape(step.group(1)) + r'\s*' + ("-" if step.group(2) == "+" else r'\+') + r'=\s*1\b')
+    return bool(other and other.search("\n".join(lines[max(0, k - 15):k + 16])))
+
+
+def _case_above(lines, i, j):
+    return next((lines[k] for k in range(i, j, -1) if re.match(r'\s*case\b', lines[k])), "")
+
+
+def _bound_error(lines, i, name):
+    """The error the local `name` was unwrapped from: `if let name = vm.errorMessage` or
+    `case .error(let name)`."""
+    for j in _blocks_above(lines, i):
+        m = re.search(r'\b(?:let|var)\s+' + re.escape(name) + r'\s*=\s*([^,{]+)', lines[j])
+        if m:
+            return next((w for w in reversed(re.findall(r'\w+', m.group(1))) if ERROR_NAME_RE.search(w)), None)
+        if re.match(r'\s*switch\b', lines[j]):
+            m = re.search(r'\.(\w+)\s*\([^)]*\b' + re.escape(name) + r'\b', _case_above(lines, i, j))
+            if m:
+                return m.group(1) if re.search(r'error|invalid|fail', m.group(1), re.I) else None
+    return None
+
+
+def _swiftui_errors(lines, code, files=(), any_view=False):
+    """(line, name, wording, shown) of every Text or Label that shows an error. `name` is the
+    variable it shows, `wording` the words when they are written out, `shown` whether an error is
+    on screen from the start."""
+    out = []
+    for i, line in enumerate(lines):
+        view = re.match(r'\s*([A-Z]\w*)\s*\(', line)
+        if view and re.search(r'Error|Validation', view.group(1)) and not view.group(1).endswith("Field") \
+                and any(_is_if(lines[j]) for j in _blocks_above(lines, i)) and (_is_silent(view.group(1), files) or (any_view and _source_of(view.group(1), files, "struct"))):
+            words = re.findall(r'\w+', ERROR_STRING_RE.sub("", line[view.end():]))
+            name = next((w for w in words if ERROR_NAME_RE.search(w)), "")
+            out.append((i, name, "" if name else view.group(1), False))
+            continue
+        m = ERROR_TEXT_RE.match(line)
+        if not m or line.strip().startswith("//"):
+            continue
+        arg = m.group(1).strip() or (lines[i + 1].strip() if i + 1 < len(lines) else "")
+        literal = re.match(r'"((?:\\.|[^"\\])*)"', arg)
+        if literal:
+            inner = re.findall(r'\\\(\s*([\w.]+)', literal.group(1))
+            words = re.sub(r'\\\([^)]*\)', '', literal.group(1))
+            if ERROR_PHRASE_RE.search(words):
+                out.append((i, next((v.split(".")[-1] for v in inner if ERROR_NAME_RE.search(v)), ""), literal.group(1), True))
+                continue
+            shown_name = next((v for v in inner if ERROR_NAME_RE.search(v)), None)
+            if shown_name is None:
+                continue
+        else:
+            vm = re.match(r'([A-Za-z_][\w.]*)[!?]?', arg)
+            if not vm:
+                continue
+            shown_name = vm.group(1)
+        name = next((p for p in reversed(shown_name.split(".")) if ERROR_NAME_RE.search(p)), shown_name.split(".")[-1])
+        init = re.search(r'\bvar\s+' + re.escape(name) + r'\s*(?::\s*String\??)?\s*=\s*"([^"]*)"', code)
+        if init and ERROR_PHRASE_RE.search(init.group(1)):
+            out.append((i, name, init.group(1), True))
+        else:
+            # A local is called by the error it was unwrapped from, the name the rest of the code uses.
+            bound = _bound_error(lines, i, name) if "." not in shown_name else None
+            if bound and (ERROR_NAME_RE.search(bound) or not ERROR_NAME_RE.search(name)):
+                name = bound
+            if bound or ERROR_NAME_RE.search(name):
+                out.append((i, name, "", False))
+    return out
+
+
+def _says_error(source, name, wording):
+    """Whether a label, value or hint in `source` speaks the error."""
+    for m in re.finditer(r'\.accessibility(?:Label|Value|Hint)\s*\(', source):
+        args = _err_args(source, m.end())
+        if (name and re.search(r'\b' + re.escape(name) + r'\b', args)) or (wording and wording in args):
+            return True
+    return False
+
+
+def _hidden_reason(lines, i, window, name, wording):
+    """Why VoiceOver cannot reach the error at line i, or None."""
+    chain = modifiers_at_depth_zero(window)
+    if re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)', chain):
+        return "error message is marked .accessibilityHidden(true), so a screen-reader user is never told what went wrong"
+    if re.search(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"\s*"', "\n".join(l for _, l in window)):
+        return "error message has an empty .accessibilityLabel, so a screen-reader user is never told what went wrong"
+    j = _opener_above(lines, i)
+    while j is not None and not re.search(r'\b(?:var|func|struct)\s+\w', lines[j]):
+        outer = modifier_chain_window(lines, j, max_lines=200)
+        chain = modifiers_at_depth_zero(outer)
+        if re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)', chain):
+            return "error message is inside a view marked .accessibilityHidden(true), so a screen-reader user is never told what went wrong"
+        if re.search(r'\.accessibilityElement\s*\(\s*(?:children\s*:\s*\.ignore\s*)?\)', chain):
+            closed = "\n".join(l for k, l in outer if k > _close_of(lines, j))
+            if not _says_error(closed, name, wording):
+                return "error message is inside a view that VoiceOver reads as one element without it, so a screen-reader user is never told what went wrong"
+            return None
+        j = _opener_above(lines, j)
+    return None
+
+
+def _close_of(lines, j):
+    depth = 0
+    for k in range(j, len(lines)):
+        code = re.sub(r'//.*', '', ERROR_STRING_RE.sub('""', lines[k]))
+        depth += sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})")
+        if depth <= 0:
+            return k
+    return len(lines) - 1
+
+
+def _model_type(code, receiver):
+    """The type name of the property `receiver`, or None."""
+    m = re.search(r'\b(?:var|let)\s+' + re.escape(receiver) + r'\s*(?::\s*(\w+)|=\s*(\w+)\s*\()', code)
+    return m and (m.group(1) or m.group(2))
+
+
+def _is_filled_in(code, name):
+    """Whether the code assigns `name` after declaring it, or computes it and may leave it empty."""
+    computed = re.search(r'\bvar\s+' + re.escape(name) + r'\s*:\s*String\??\s*\{', code)
+    if computed and re.search(r'""|\bnil\b', _braced(code, computed.end())):
+        return True
+    return re.search(r'(?<![.\w])(?:self\.|\w+\.)?' + re.escape(name) + r'\s*=(?!=)', re.sub(
+        r'\b(?:var|let)\s+' + re.escape(name) + r'\b[^\n]*', '', code)) is not None
+
+
+def _appears_later(lines, code, i, name, shown, files=()):
+    """Whether the error at line i comes on screen after the user acts: it is inside an `if` or an
+    error `case` on the screen's state, is faded in, or is empty until code fills it in."""
+    for j in _blocks_above(lines, i):
+        if _is_if(lines[j]):
+            return True
+        if re.match(r'\s*switch\b', lines[j]) and re.search(r'error|invalid|fail', _case_above(lines, i, j), re.I):
+            end = _close_of(lines, j)  # a field in another case is gone when the error shows
+            return any(_is_field(lines, k) for k in range(max(0, i - 30), min(len(lines), i + 13)) if not j < k < end)
+    chain = modifiers_at_depth_zero(modifier_chain_window(lines, i, max_lines=40))
+    if re.search(r'\.opacity\s*\([^\n]*\?\s*(?:0(?:\.0)?\s*:|[\d.]+\s*:\s*0(?:\.0)?\s*\))', chain):
+        return True
+    if shown or not name:
+        return False
+    owner = re.search(r'\b(\w+)[?!]?\.' + re.escape(name) + r'\b', lines[i])
+    kind = owner and _model_type(code, owner.group(1))
+    return _is_filled_in(code, name) or bool(kind and _is_filled_in(_source_of(kind, files), name))
+
+
+def _is_rule_or_caption(lines, i, name, wording):
+    """Whether the text states a rule or marks a required field, and is not an error."""
+    if name or ERROR_PHRASE_RE.search(WEAK_ERROR_RE.sub("", wording)):
+        return False
+    conditions = [lines[j] for j in _blocks_above(lines, i) if _is_if(lines[j])]
+    if any(ERROR_CONDITION_RE.search(c) for c in conditions):
+        return False
+    return bool(conditions) or REQUIRED_CAPTION_RE.search(wording) is not None
+
+
+def swiftui_unannounced_errors(lines, text, files=()):
+    """(line, window, element, detail) of each error a screen-reader user is not told about."""
+    return [(i, window, wording or name, reason) for i, window, name, wording, reason in _judged_errors(lines, text, files) if reason]
+
+
+def _judged_errors(lines, text, files=(), any_view=False):
+    """(line, window, name, wording, reason) of each error beside a field: `reason` says why a
+    screen-reader user is not told about it, and is None when they are. `any_view` adds errors
+    shown by a view of the app's that announces them itself."""
+    code = _err_without_comments(text)
+    errors = _swiftui_errors(lines, code, files, any_view)
+    if not errors:
+        return []
+    scanned, helpers = _scanned_code(files)
+    posts = _announced_texts(code, helpers)
+    names = {e[1] for e in errors if e[1]}
+    # The view model may do the announcing, usually from its own file.
+    for owner in set(re.findall(r'\b(\w+)[?!]?\.(?:' + "|".join(map(re.escape, sorted(names))) + r')\b', code)) if names else ():
+        kind = _model_type(code, owner)
+        model = _source_of(kind, files, "class|struct|actor|extension") if kind else ""
+        if model:
+            posts += _announced_texts(model, helpers)
+        elif kind:  # behind a protocol: any file's post that names one of these errors
+            posts += [p for _, other in scanned for p in _announced_texts(other, helpers)
+                      if any(re.search(r'\b' + re.escape(n) + r'\b', p) for n in names)]
+    # VoiceOver reads an alert when it opens.
+    alerts = ["\n".join(lines[j:_close_of(lines, j) + 1]) for j, l in enumerate(lines) if ALERT_RE.search(l)]
+    moves_focus = VO_FOCUS_RE.search(code) is not None
+    out = []
+    for i, name, wording, shown in errors:
+        near = list(range(max(0, i - 30), min(len(lines), i + 13)))
+        fields = [k for k in near if _is_field(lines, k)]
+        if not fields:
+            continue
+        if any(ALERT_RE.search(lines[j]) for j in _blocks_above(lines, i)) or _is_rule_or_caption(lines, i, name, wording) \
+                or (name and any(re.search(r'\b' + re.escape(name) + r'\b', a) for a in alerts)):
+            continue
+        if name and any(re.search(r'\w\s*\(.*\b\w+\s*:[^,]*\b' + re.escape(name) + r'\b', lines[k]) for k in fields):
+            continue  # a custom field given the error shows it itself
+        window = modifier_chain_window(lines, i, max_lines=40)
+        reason = None
+        view = re.match(r'\s*([A-Z]\w*)', lines[i]).group(1)
+        announces_itself = view not in ("Text", "Label") and not _is_silent(view, files)
+        if not announces_itself and not _is_announced(name, wording if name == "" else "", posts, names) and not any(
+                _says_error("\n".join(l for _, l in modifier_chain_window(lines, k, max_lines=40)), name, wording) for k in fields):
+            reason = _hidden_reason(lines, i, window, name, wording)
+            if reason is None and not moves_focus and not LIVE_TRAIT_RE.search("\n".join(l for _, l in window)) \
+                    and _appears_later(lines, code, i, name, shown, files):
+                reason = "error message appears after the user acts and nothing announces it, so a screen-reader user is not told what went wrong"
+        out.append((i, window, name, wording, reason))
+    return out
+
+
+# MARK: - BB40097: an error message that says how to fix it
+#
+#   SWIFTUI_ERROR_SUGGESTION   PASS  BB40097  error text beside a field that a screen-reader user is
+#   UIKIT_ERROR_SUGGESTION     PASS  BB40097  told about, with how to put it right. Errors held in a
+#                                             variable or label are judged by the messages put in it.
+
+# An instruction: a verb that opens a clause or follows "please" or "must". "Check failed",
+# "Failed to use the code" and "Please try again" name no fix.
+SUGGESTION_RE = re.compile(
+    r"(?:^|[.:;,!?\n•–—(]\s*|\s-\s+|\b(?:please|kindly|must|should|need to|needs to|have to|has to|then|instead)\s+(?:also\s+|only\s+)?)"
+    r"(?:(?:re-?)?enter|type|use|(?:double-?|re-?)?check|verify|confirm|choose|select|pick|add|include|provide|remove|shorten|fill (?:in|out)|"
+    r"update|accept|agree to|tick|upload|create|make sure|ensure|sign in|log in|try(?!\s+(?:again|later)(?:\s+(?:later|soon|shortly))?\s*(?:[.!,;]|in\b|after\b|$)))"
+    r"\b(?!-|\s+(?:failed|failure|error|invalid|is|was|has|did|does|key|could|cannot|can['’]t)\b)", re.IGNORECASE)
+# What the value has to be, or an example of it.
+SUGGESTED_RULE_RE = re.compile(
+    r"\bat (?:least|most)\b.*\d|\b(?:minimum|maximum|no more than|between|exactly)\b[^.]{0,25}\d|"
+    r"\b\d+\s*(?:or more\s+|(?:to|-|–)\s*\d+\s+)?(?:characters?|digits?|letters?)\b|"
+    r"\bmust (?:contain|include|start with|end with|match|be (?:\d|in the|after|before|a number|the same|numeric|less|greater|more|over|under))\b|"
+    r"\b(?:do not|don['’]t|avoid|must not|should not|cannot|can['’]t) (?:use|contain|include|start|end)\b|"
+    r"\be\.?g\.?(?=\W)|\bfor example\b|\bsuch as\b|\blike \S+@|\bin the format\b|\bformat:|\b(?:dd|mm)/(?:mm|dd|yy)", re.IGNORECASE)
+ERROR_STYLE_RE = re.compile(r'\b(?:foreground\w*|tint|fill)\s*\([^\n]*(?:\bred\b|systemRed|error|danger|destructive|invalid)', re.IGNORECASE)
+
+
+def _suggests(words):
+    """Whether an error message tells the user how to put it right."""
+    words = re.sub(r'\\\((?:[^()]|\([^()]*\))*\)', '0', words).replace("\\n", "\n")
+    return " " in words.strip() and (SUGGESTION_RE.search(words) is not None or SUGGESTED_RULE_RE.search(words) is not None)
+
+
+def _reads_as_error(words, lines, i):
+    """Whether words written out at line i are an error and not help for filling in the field."""
+    if SUGGESTION_RE.search(words) and ERROR_WORDING_RE.search(words):
+        return True
+    plain = re.sub(r'(?i)\b(?:enter|provide|choose|select) a valid\b', '', WEAK_ERROR_RE.sub("", words))
+    if ERROR_PHRASE_RE.search(plain):
+        return True
+    above = list(_blocks_above(lines, i))
+    if any(_is_if(lines[j]) and ERROR_CONDITION_RE.search(lines[j]) for j in above):
+        return True
+    chains = [modifier_chain_window(lines, i, max_lines=40)] + [modifier_chain_window(lines, j, max_lines=200) for j in above[:1]
+                                                               if not re.match(r'\s*(?:VStack|Form|Section|ScrollView|List)\b', lines[j])]
+    return any(ERROR_STYLE_RE.search("\n".join(l for _, l in c)) for c in chains)
+
+
+def _expression(code, start):
+    """The source of the expression that starts at `start`, over the lines it runs on to."""
+    out, depth = [], 0
+    for line in code[start:start + 4000].split("\n")[:40]:
+        if out and depth <= 0 and not re.match(r'\s*(?:[?:+.]|\|\||&&)', line) and not re.search(r'(?:[=?:+(,]|return)\s*$', out[-1]):
+            break
+        out.append(line)
+        bare = ERROR_STRING_RE.sub('""', line)
+        depth += sum(bare.count(c) for c in "{([") - sum(bare.count(c) for c in "})]")
+        if depth < 0:
+            break
+    return "\n".join(out)
+
+
+def _strings_of(expression, files, code=""):
+    """The messages an expression can give: its own, and those of the functions and error types it uses."""
+    found = ERROR_STRING_RE.findall(expression)
+    bare = ERROR_STRING_RE.sub('""', expression)
+    for called in set(re.findall(r'(?<![\w])([a-z]\w*)\s*\(', bare)) - {"if", "switch", "guard", "return", "map", "filter", "first"}:
+        found += ERROR_STRING_RE.findall(_source_of(called, files, "func"))
+    for kind in set(re.findall(r'\b([A-Z]\w*(?:Error|Validation\w*))\b', bare)):
+        found += ERROR_STRING_RE.findall(_source_of(kind, files, "enum|struct|extension"))
+    return found
+
+
+def _messages_in(name, code, files):
+    """Every message the code puts in `name`: assigned, computed, appended, or given to the state
+    case of that name."""
+    found = []
+    n = re.escape(name)
+    for m in re.finditer(r'(?<![\w])' + n + r'[?!]?(?:\[[^\]\n]*\])?\s*=(?!=)', code):
+        found += _strings_of(_expression(code, m.end()), files)
+    for m in re.finditer(r'(?:\.' + n + r'|\b' + n + r'\.(?:append|insert))\s*\(', code):
+        found += _strings_of(_err_args(code, m.end()), files)
+    for m in re.finditer(r'\bvar\s+' + n + r'\s*:\s*\[?([A-Z]\w*)[^\n={]*(\{)?', code):
+        if m.group(2):
+            found += _strings_of(_braced(code, m.end()), files)
+        if m.group(1) not in ("String", "Bool", "Error", "Text", "LocalizedStringKey", "Int"):
+            found += ERROR_STRING_RE.findall(_source_of(m.group(1), files, "enum|struct|extension"))
+    return found
+
+
+def _unique(items):
+    return list(dict.fromkeys(items))
+
+
+def swiftui_error_suggestions(lines, text, files=()):
+    """(line, window, message) of each error message that a screen-reader user is told and that
+    says how to fix the error. An error that can read several ways gives each such message."""
+    code = _err_without_comments(text)
+    out = []
+    for i, window, name, wording, reason in _judged_errors(lines, text, files, any_view=True):
+        if reason:
+            continue
+        own = OWN_LABEL_RE.search(_own_chain(window))
+        if own and not (name and re.search(r'\b' + re.escape(name) + r'\b', own.group(1))):
+            messages = [own.group(1)]  # what VoiceOver says in place of the text
+            if not name and not _reads_as_error(wording, lines, i):
+                continue
+        elif wording and not name:
+            messages = [wording] if _reads_as_error(wording, lines, i) else []
+        else:
+            messages = [wording] if wording else []
+            messages += _messages_in(name, code, files)
+            for owner in set(re.findall(r'\b(\w+)[?!]?\.' + re.escape(name) + r'\b', code)):
+                kind = _model_type(code, owner)
+                if kind:
+                    messages += _messages_in(name, _source_of(kind, files, "class|struct|actor|extension"), files)
+        out += [(i, window, m) for m in _unique(messages) if _suggests(m)]
+    return out
+
+
+# Functions that build a screen before anyone uses it: text set there is not a new error.
+UIKIT_SETUP_FUNC_RE = re.compile(r'(?i)^(?:init|loadView|viewDidLoad|viewWillAppear|viewDidLayoutSubviews|layoutSubviews|awakeFromNib|'
+                                 r'(?:set[uU]p|setUp|configure|build|make|create|layout|add|style|clear|hide|reset|place)\w*)$')
+
+
+# A closure that a set-up function hands over to run when something happens later.
+LATER_CLOSURE_RE = re.compile(r'(?:\bUIAction\b[^\n{]*|\.(?:sink|bind|subscribe|drive|observe)\b[^\n{]*|\bon[A-Z]\w*\s*=\s*)\{')
+# Calls that take a label to style or place it, not to show it.
+STYLING_CALL_RE = re.compile(r'spacing|priority|colou?r|font|theme|style|appearance|constraint|layout|reset|offset|inset|frame|hidden', re.I)
+
+
+UIKIT_FIELD_RE = re.compile(r'\b(?:UITextField|UITextView|UISearchTextField|UISearchBar|UISwitch|UISlider|UIStepper|UISegmentedControl|UIPickerView|'
+                            r'UIDatePicker|UIColorWell)\b|[:=]\s*\[?\s*(?=[A-Z])\w*(?:TextField|TextView|Check[bB]ox|Check[bB]ox(?:Button|View|Control)|RadioButton|RadioGroup)\b')
+UIKIT_CONTROL_BASES = r'UITextField|UITextView|UISlider|UISwitch|UIStepper|UISegmentedControl\b'
+UIKIT_TICK_RE = re.compile(r'\.isSelected\b|\.toggle\s*\(|\b((?:self\.)?\w+)\s*=\s*!\s*\1\b')
+
+
+VALUE_CONTROL_RE = re.compile(r'\.(?:valueChanged|editingChanged)\b|\bvar\s+(?:\w*[vV]alue|\w*[rR]ating|isOn|isChecked|text|selected\w+)\b|'
+                              r'\bclass\s+\w*(?:Rating|Stepper|Slider|Switch|Toggle|Check|Radio|Picker|Field|Input|Segment|Dial)')
+
+
+def _without_non_fields(code):
+    """`code` without the controls that take no form value: read-only text views, playback
+    sliders, and the search bar or filter of a list."""
+    if not re.search(r'\.isEditable\s*=(?!\s*false)', code):
+        code = re.sub(r':\s*UITextView\s*=\s*\{[^{}]*\.isEditable\s*=\s*false[^{}]*\}', '', code)
+        for name in set(re.findall(r'(\w+)[?!]?\.isEditable\s*=\s*false', code)):
+            code = re.sub(r'\b(?:let|var)\s+' + name + r'\s*[:=]\s*UITextView\b', '', code)
+    code = re.sub(r'\b(?:let|var)\s+\w*(?:scrub|seek|progress|playback|volume|position|timeline)\w*\s*[:=]\s*UISlider\b(?:[!?]|\s*=\s*UISlider\b)?', '', code, flags=re.I)
+    if re.search(r'\bUI(?:Table|Collection)View\b', code):
+        code = re.sub(r'\b(?:UISearchBar|UISegmentedControl)\b', '', code)
+    return code
+
+
+def _header_of(kind, files):
+    """What the class `kind` inherits from and conforms to, or ''."""
+    for _, code in _scanned_code(files)[0]:
+        m = kind in code and re.search(r'\bclass\s+' + kind + r'\b(?:\s*<[^>{]*>)?\s*:\s*([^{]*)\{', code)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _is_view_class(header, files, depth=0):
+    """Whether a class with this inheritance list is a view, directly or through the app's own."""
+    base = re.match(r'\s*([A-Z]\w*)', header)
+    if not base or depth > 5:
+        return False
+    if base.group(1).startswith("UI"):
+        return "Controller" not in base.group(1)
+    return _is_view_class(_header_of(base.group(1), files), files, depth + 1)
+
+
+def _has_uikit_field(body, files, header="", seen=None):
+    """Whether a class holds a form control: one of UIKit's, a checkbox or rating made from
+    buttons or images, a menu that shows its choice, or a view of the app's that is or holds one."""
+    seen = set() if seen is None else seen
+    if UIKIT_FIELD_RE.search(_without_non_fields(body)):
+        return True
+    button = "UIButton" in body or "UIButton" in header
+    if _draws_checkbox(body) and UIKIT_TICK_RE.search(body) and (button or ("UIImageView" in body and "UITapGestureRecognizer" in body)):
+        return True
+    if button and re.search(r'changesSelectionAsPrimaryAction\s*=\s*true', body) and (_draws_checkbox(body) or re.search(r'\.menu\s*=|\bUIMenu\s*\(', body)):
+        return True
+    if re.search(r'\bshowsMenuAsPrimaryAction\s*=\s*true', body) and any(
+            re.search(r'\b(?:self[?!]?\.)?(?!\w*(?:[sS]ort|[fF]ilter))[a-z]\w*\s*=(?!=)\s*(?!true\b|false\b|nil\b)[\w.]|\.setTitle\s*\(', _braced(body, a.end()))
+            for a in re.finditer(r'\bUIAction\s*\([^{}]*\{', body)):
+        return True
+    if button and re.search(r'"star(?:\.fill)?"', body) and re.search(r'\b\w*[rR]ating\w*\s*=(?!=)|\[UIButton\]', body):
+        return True
+    kinds = set(re.findall(r'\b(?:let|var)\s+\w+\s*(?::\s*|=\s*)\[?([A-Z]\w*)', body)) | set(re.findall(r'\bas[!?]\s*([A-Z]\w*Cell)\b|', body)) \
+        | set(re.findall(r'\b([A-Z]\w*Cell)\.self\b', body)) | set(re.findall(r'^\s*([A-Z]\w*)', header))
+    for kind in kinds:
+        if not kind or kind in seen or kind.startswith("UI") or (kind.endswith(("Controller", "VC", "ViewModel", "Coordinator")) and not header.startswith(kind)):
+            continue
+        seen.add(kind)
+        above = _header_of(kind, files)
+        if re.match(r'\s*(?:' + UIKIT_CONTROL_BASES + r')\b', above) or re.search(r'\b(?:UIKeyInput|UITextInput)\b', above):
+            return True
+        source = _source_of(kind, files, "class")
+        # A control of the app's own is a field when it holds a value; a card only takes taps.
+        root = above
+        for _ in range(5):
+            up = re.match(r'\s*([A-Z]\w*)', root)
+            if not up or up.group(1).startswith("UI"):
+                break
+            root = _header_of(up.group(1), files)
+        if re.match(r'\s*UIControl\b', root) and VALUE_CONTROL_RE.search(source + " class " + kind):
+            return True
+        if re.search(r'Rating|Stepper|Check|Radio|OTP|Pin(?=[A-Z]|$)|Code(?:Entry|Input)', kind) \
+                and re.search(r'\bvar\s+(?:\w*[vV]alue|\w*[rR]ating|\w*[cC]ode|\w*[pP]in|isOn|isChecked|selected\w*)\b', source):
+            return True
+        # Only a view, or the class this one extends, can put a field on the screen.
+        if not header.startswith(kind) and not _is_view_class(above, files):
+            continue
+        if (source or above) and _has_uikit_field(source, files, above, seen):
+            return True
+    return False
+
+
+def _field_says(part, label, value):
+    """Whether the code also gives `value`, the label's new text, to another view to speak."""
+    value = value.strip().rstrip("}").strip()
+    if not re.fullmatch(r'"(?:\\.|[^"\\])+"|[A-Za-z_][\w.]*', value):
+        return False
+    return any(m.group(1) != label and re.search(r'(?<![\w.])' + re.escape(value) + r'(?![\w.])', m.group(2))
+               for m in re.finditer(r'(\w+)[?!]?\.accessibility(?:Value|Hint|Label)\s*=\s*([^\n;]*)', part))
+
+
+def _label_messages(label, texts, parts, body, files, shared):
+    """Every message a label can show: written out where its text is set, held in what the text is
+    set from, or handed to the function that sets it. `shared` is for a field view of the app's,
+    which is given its messages by other classes."""
+    everywhere = "\n".join(code for _, code in _scanned_code(files)[0]) if shared else body
+    found = ERROR_STRING_RE.findall(texts)
+    for m in re.finditer(r'(?<![\w.])(?:self[?!]?\.)?' + re.escape(label) + r'[?!]?\.(?:text|attributedText)\s*=(?!=)', body):
+        found += _strings_of(_expression(body, m.end()), files)
+    for value in set(re.findall(r'(?<![\w.])(?:\w+[?!]?\.)*([a-z]\w*)', ERROR_STRING_RE.sub('', texts))):
+        if not ERROR_NAME_RE.search(value) and value not in ("message", "text"):
+            continue
+        found += _messages_in(value, everywhere, files)
+        for owner in set(re.findall(r'\b(\w+)[?!]?\.\$?' + value + r'\b', body)):
+            kind = _model_type(body, owner)
+            if kind:
+                found += _messages_in(value, _source_of(kind, files, "class|struct|actor|extension"), files)
+    for part in parts:
+        f = re.match(r'[^\n]*?\bfunc\s+(\w+)\s*\(([^)]*)\)', part)
+        sets = f and re.search(re.escape(label) + r'[?!]?\.(?:text|attributedText)\s*=\s*([a-z]\w*)\b', part)
+        if sets and re.search(r'\b' + sets.group(1) + r'\s*:', f.group(2)):
+            for m in re.finditer(r'(?<!func )\b' + f.group(1) + r'\s*\(', everywhere):
+                found += _strings_of(_err_args(everywhere, m.end()), files)
+    # Handed over together with the label: showError("…", on: emailErrorLabel).
+    for m in re.finditer(r'(?<!func )\b\w*(?:[sS]how|[dD]isplay|[pP]resent|[sS]et|[mM]ark|[uU]pdate)\w*\s*\(', body):
+        args = _err_args(body, m.end())
+        if re.search(r'(?<![\w.])' + re.escape(label) + r'\b', args):
+            found += ERROR_STRING_RE.findall(args)
+    return [m for m in _unique(found) if _suggests(m)]
+
+
+def _later_code(body):
+    """The parts of a class that run after its screen is built: functions, property observers, and
+    in set-up functions only the closures that run later."""
+    lines = body.split("\n")
+    for f in re.finditer(r'\bfunc\s+(\w+)\s*(?=[(<])|\b(init)\s*(?=\()|\b(?:didSet|willSet|set)\s*(?:\(\s*\w+\s*\)\s*)?\{', body):
+        name = f.group(1) or f.group(2)
+        if name is None:
+            # An outlet's own observer styles the view when the screen loads.
+            if not re.search(r'\bvar\s+\w+\s*:\s*UI\w+[!?]?\s*\{\s*$', body[max(0, f.start() - 200):f.start()]):
+                yield _braced(body, f.end())
+            continue
+        at = body.count("\n", 0, f.start())
+        part = "\n".join(lines[at:_func_close(lines, at) + 1])
+        if UIKIT_SETUP_FUNC_RE.match(name):
+            part = "\n".join(_braced(part, m.end()) for m in LATER_CLOSURE_RE.finditer(part))
+        yield part
+
+
+def _label_is_told(label, texts, shown, sources, posts, body, lines, labels):
+    """Whether a screen-reader user hears what code puts in the label."""
+    mine = set(re.findall(r'\b[a-z]\w*', ERROR_STRING_RE.sub('', texts)))
+    others = (set(shown) | sources) - mine - {label}
+    if any(_is_announced(n, "", posts, others | {n}) for n in {label} | (mine & sources)):
+        return True
+    if any(s and s in p for p in posts for s in ERROR_STRING_RE.findall(texts)):
+        return True
+    declared = "\n".join(lines[labels[label]:_close_of(lines, labels[label]) + 1])
+    if LIVE_TRAIT_RE.search(declared) or re.search(re.escape(label) + r'[?!]?\.accessibilityTraits[^\n]*\.updatesFrequently', body):
+        return True
+    return re.search(r'\.accessibility(?:Value|Hint|Label)\s*=\s*[^\n]*\b' + re.escape(label) + r'\b', body) is not None
+
+
+def check_uikit_error_not_announced(files):
+    """UIKit error labels that code fills in or shows, in a class that never announces them. The
+    row carries the class and the property, which the framework finds on the live screen."""
+    findings = []
+    scanned, helpers = _scanned_code(files)
+    for path, code in scanned:
+        if "import UIKit" not in code or "Label" not in code:
+            continue
+        lines = code.split("\n")
+        for c in re.finditer(r'\bclass\s+(\w+)(?:\s*<[^>{]*>)?\s*(?:(?::|where\b)[^{]*)?\{', code):
+            first = code.count("\n", 0, c.end() - 1)
+            last = _close_of(lines, first)
+            labels = {}
+            for k in range(first, last + 1):
+                d = re.search(r'\b(?:let|var)\s+(\w+)\s*(?::\s*UILabel\b|=\s*UILabel\s*\()', lines[k])
+                if not d:
+                    # A label of the app's own type, or made by a function: judged when its source is here.
+                    d = re.search(r'\b(?:let|var)\s+(\w*[eE]rror\w*)\s*(?::\s*([A-Z]\w*Label)\b|=\s*(?:\w+\.)?(\w*Label)\s*\()', lines[k])
+                    if d and not _is_silent(d.group(2) or d.group(3), files):
+                        continue
+                if d and _opener_above(lines, k) == first:
+                    labels[d.group(1)] = k
+            if not labels:
+                continue
+            body = "\n".join(lines[first:last + 1])
+            if not _has_uikit_field(body, files, _header_of(c.group(1), files)):
+                continue
+            body += "\n" + _source_of(c.group(1), files, "extension")
+            shown, spoken = {}, {}
+            parts = list(_later_code(body))
+            for part in parts:
+                checks = " ".join(re.findall(r'\b(?:if|guard|case)\b[^\n{]*|[^\n]*\?[^\n]*:', part))
+                for label in labels:
+                    own = r'(?<![\w.])(?:self[?!]?\.)?' + re.escape(label) + r'[?!]?'
+                    texts = re.findall(own + r'\.(?:text|attributedText)\s*=(?!=)\s*([^\n;]*)', part)
+                    texts = [t for t in texts if t.strip() not in ('""', "nil", "")]
+                    reveals = re.search(own + r'\.(?:isHidden\s*=(?!=|\s*true\b)|alpha\s*=(?!=|\s*0(?:\.0)?\s*(?:$|[;}\n])))', part)
+                    # Handed to a function of the app that shows it.
+                    passed = any(not STYLING_CALL_RE.search(p) and any(re.search(r'\bfunc\s+' + p + r'\b', o) for _, o in scanned)
+                                 for p in re.findall(r'(?<!func )\b(\w*(?:show|display|present|set|mark|update)\w*)\s*\([^\n]*(?<![\w.])'
+                                                     + re.escape(label) + r'\b', part, re.I))
+                    words = [w for t in texts for w in ERROR_STRING_RE.findall(t) if ERROR_PHRASE_RE.search(w)]
+                    worded = any(ERROR_PHRASE_RE.search(WEAK_ERROR_RE.sub("", w)) for w in words) or (words and ERROR_CONDITION_RE.search(checks))
+                    if any(_field_says(part, label, t) for t in texts):
+                        spoken.setdefault(label, "\n".join(texts))
+                        continue
+                    if worded or (ERROR_NAME_RE.search(label) and (texts or reveals or passed)):
+                        shown[label] = "\n".join(([shown[label]] if label in shown else []) + texts)
+            if not shown and not spoken:
+                continue
+            posts = _announced_texts(body, helpers)
+            sources = {w for t in shown.values() for w in re.findall(r'\b[a-z]\w*', ERROR_STRING_RE.sub('', t)) if ERROR_NAME_RE.search(w)}
+            for label, texts in {**spoken, **shown}.items():
+                if label not in shown or _label_is_told(label, texts, shown, sources, posts, body, lines, labels):
+                    if not ERROR_NAME_RE.search(label) and label not in shown:
+                        continue
+                    declared = "\n".join(lines[labels[label]:_close_of(lines, labels[label]) + 1])
+                    said = re.search(r'\.text\s*=\s*("(?:\\.|[^"\\])*")', declared)
+                    shared = re.search(r'\bUI(?!\w*Controller)\w*(?:View|Control|Cell|Field)\b', _header_of(c.group(1), files)) is not None
+                    messages = _label_messages(label, texts + ("\n" + said.group(1) if said else ""), parts, body, files, shared)
+                    if messages:
+                        findings.append({"check": "UIKIT_ERROR_SUGGESTION", "severity": "PASS", "file": path,
+                                         "line": labels[label] + 1, "element": label, "owner": c.group(1),
+                                         "detail": f"{label} is announced when it appears and tells the user how to fix the error: {messages[0]}"})
+                    continue
+                findings.append({"check": "UIKIT_ERROR_NOT_ANNOUNCED", "severity": "FAIL", "file": path,
+                                 "line": labels[label] + 1, "element": label, "owner": c.group(1),
+                                 "detail": f"{label} is shown after the user acts and nothing announces it, so a screen-reader user is not told what went wrong"})
+    return findings
+
+
+def _func_close(lines, at):
+    """The last line of the function declared at line `at`, whose `{` may be lines below."""
+    depth, opened = 0, False
+    for k in range(at, len(lines)):
+        code = ERROR_STRING_RE.sub('""', lines[k])
+        opened = opened or "{" in code
+        depth += code.count("{") - code.count("}")
+        if opened and depth <= 0:
+            return k
+    return len(lines) - 1
+
+
 FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(')
 PROGRESS_RE = re.compile(r'^\s*ProgressView\b')
 
@@ -4768,6 +6045,11 @@ def check_swiftui_batch2_rules(files):
                 add("SWIFTUI_LOADING_CONTRAST", "FAIL", anchor, element,
                     f"loading indicator contrast ratio {ratio:.2f}:1 is below the 3:1 minimum")
 
+        # Error text a screen-reader user is not told about.
+        for at, window, element, detail in swiftui_unannounced_errors(lines, text, files):
+            anchor = _first_src(window, lines)
+            add("SWIFTUI_ERROR_NOT_ANNOUNCED", "FAIL", at if anchor is None else anchor, element, detail)
+
         titled = False
         for i, line in enumerate(lines):
             stripped = line.strip()
@@ -4780,19 +6062,6 @@ def check_swiftui_batch2_rules(files):
                 titled = True
                 add("SWIFTUI_SCREEN_TITLE", "PASS", i, nt.group(1) or nt.group(2),
                     "the screen declares a title with .navigationTitle")
-
-            # Error wording hidden from VoiceOver, beside a field.
-            wording = error_wording_of(line, text)
-            if wording is not None and not error_is_announced(line, text):
-                window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window, lines)
-                if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
-                                                    modifiers_at_depth_zero(window)):
-                    near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
-                    after = "\n".join(lines[i + 1:i + 12])
-                    if re.search(r'\b(?:TextField|SecureField)\s*\(', near + "\n" + after):
-                        add("SWIFTUI_ERROR_NOT_ANNOUNCED", "FAIL", anchor, wording,
-                            "error message is marked .accessibilityHidden(true), so a screen-reader user is never told what went wrong")
 
             # Text field border contrast.
             if FIELD_RE.match(line):
@@ -4863,8 +6132,11 @@ def check_swiftui_batch2_rules(files):
                 anchor = _first_src(window, lines)
                 if anchor is not None and re.search(r'\.accessibilityHidden\s*\(\s*true\s*\)',
                                                     modifiers_at_depth_zero(window)):
-                    add("SWIFTUI_TAB_HIDDEN", "VALIDATE", anchor, "TabView",
-                        "tab control is marked .accessibilityHidden(true) — confirm a screen-reader user can switch tabs another way")
+                    for element, detail in hidden_tab_rows("TabView", window, text,
+                                                           "marked .accessibilityHidden(true)", "TabView"):
+                        # Not add(): that keeps one row per line, and these share theirs.
+                        findings.append({"check": "SWIFTUI_TAB_HIDDEN", "severity": "VALIDATE", "file": path,
+                                         "line": anchor + 1, "element": element, "detail": detail})
 
             # Modals: a view carrying .isModal.
             if MODAL_CONTAINER_RE.match(line):
@@ -5078,7 +6350,6 @@ SLIDER_RE = re.compile(r'^\s*Slider\s*\(')
 ADJUSTABLE_ACTION_RE = re.compile(r'\.accessibilityAdjustableAction\s*[\(\{]')
 EMPTY_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"\s*"\s*\)')
 EMPTY_VALUE_RE = re.compile(r'\.accessibilityValue\s*\(\s*(?:Text\s*\(\s*)?"\s*"\s*\)')
-SUGGESTION_RE = re.compile(r'\b(?:please|try|enter|use|check|verify|make sure|ensure)\b', re.IGNORECASE)
 HIDDEN_TRUE_RE = re.compile(r'\.accessibilityHidden\s*\(\s*true\s*\)')
 
 
@@ -5091,6 +6362,20 @@ def _src_in(window, lines=None):
     if window and not _file_tags_itself(lines):
         return window[0][0]
     return None
+
+
+OWN_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"([^"]*)"')
+
+
+def _own_chain(window):
+    """The lines of a modifier chain that are outside every closure body, string literals kept,
+    so a Map's own label is not confused with its Marker("Store") or an annotation's label."""
+    own, depth = [], 0
+    for _, l in window:
+        if depth == 0:
+            own.append(l)
+        depth += l.count("{") - l.count("}")
+    return "\n".join(own)
 
 
 def check_swiftui_batch4_rules(files):
@@ -5124,9 +6409,10 @@ def check_swiftui_batch4_rules(files):
                 chain0 = modifiers_at_depth_zero(window)
                 if HIDDEN_TRUE_RE.search(chain0):
                     continue  # hidden from VoiceOver — the hidden-content rules' finding
-                raw = "\n".join(l for _, l in window)
-                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(raw):
-                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, source_label(raw) or "Map",
+                own = _own_chain(window)
+                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(own):
+                    own_label = OWN_LABEL_RE.search(own)
+                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, own_label.group(1) if own_label else "Map",
                         "map has an .accessibilityLabel describing what it shows")
                 else:
                     add("SWIFTUI_MAP_NO_LABEL", "FAIL", anchor, "Map",
@@ -5178,18 +6464,15 @@ def check_swiftui_batch4_rules(files):
                     add("SWIFTUI_ADJUSTABLE_NO_VALUE", "FAIL", anchor, name,
                         "view has .accessibilityAdjustableAction but no .accessibilityValue, so VoiceOver offers swipe up/down and never says the current value")
 
-            # Error message that suggests a fix.
-            tm = TEXT_CALL_RE.match(line)
-            if tm and ERROR_WORDING_RE.search(tm.group(1)) and SUGGESTION_RE.search(tm.group(1)):
-                window = modifier_chain_window(lines, i, max_lines=40)
-                anchor = _first_src(window, lines)
-                if anchor is None or HIDDEN_TRUE_RE.search(modifiers_at_depth_zero(window)):
-                    continue  # a hidden error is BB40095's
-                near = "\n".join(enclosing_block_lines(lines, i, max_lookback=30))
-                after = "\n".join(lines[i + 1:i + 12])
-                if re.search(r'\b(?:TextField|SecureField)\s*\(', near + "\n" + after):
-                    add("SWIFTUI_ERROR_SUGGESTION", "PASS", anchor, tm.group(1),
-                        "error message is read by VoiceOver and tells the user how to fix the error")
+        # Error message that suggests a fix.
+        told = set()
+        for i, window, message in swiftui_error_suggestions(lines, text, files):
+            anchor = _first_src(window, lines)
+            anchor = i if anchor is None else anchor
+            if (anchor, message) not in told:
+                told.add((anchor, message))
+                findings.append({"check": "SWIFTUI_ERROR_SUGGESTION", "severity": "PASS", "file": path, "line": anchor + 1, "element": message,
+                                 "detail": "error message is read by VoiceOver and tells the user how to fix the error"})
     return findings
 
 
@@ -5403,6 +6686,7 @@ def main():
         + check_swiftui_new_rules(files)
         + check_swiftui_button_disabled_state(files)
         + check_uikit_button_disabled_state(files)
+        + check_uikit_error_not_announced(files)
         + check_swiftui_batch2_rules(files)
         + check_swiftui_batch3_rules(files)
         + check_swiftui_batch4_rules(files)
@@ -5443,6 +6727,7 @@ def main():
                 "element": f.get("element", ""),
                 "hasRealAction": f.get("hasRealAction", False),
                 "detail": f["detail"],
+                **({"owner": f["owner"]} if "owner" in f else {}),
             }
             for f in findings
         ]
