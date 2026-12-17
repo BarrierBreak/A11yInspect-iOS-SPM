@@ -3659,7 +3659,8 @@ def check_swiftui_inline_link_colour(files):
 #
 #   SWIFTUI_NATIVE_STATE_OK          PASS      BB40277
 #   SWIFTUI_BUTTON_NOT_INTERACTIVE   VALIDATE  BB40001
-#   SWIFTUI_PLACEHOLDER_ONLY_FIELD   FAIL      BB40034
+#   SWIFTUI_BUTTON_STATE_NOT_DEFINED FAIL      BB40079
+#   SWIFTUI_FIELD_NO_VISIBLE_LABEL   FAIL      BB40093
 #   SWIFTUI_GESTURE_NO_CUSTOM_ACTION FAIL      BB40190
 #   SWIFTUI_GESTURE_CUSTOM_ACTION    PASS      BB40191
 #   SWIFTUI_TOUCH_DOWN_ACTION        FAIL      BB40136
@@ -3734,6 +3735,663 @@ def _labelled_above(lines, i, max_back=8):
         if st == "}" or NATIVE_CONTROL_RE.match(lines[j]):
             return False
     return False
+
+
+# MARK: - BB40079 for SwiftUI: disabled state of a button not defined
+#
+#   SWIFTUI_BUTTON_STATE_NOT_DEFINED   FAIL   BB40079   (WCAG 4.1.2 Name, Role, Value, A)
+#
+# A Button that LOOKS disabled but is never put in the disabled state still reads as an enabled
+# button to VoiceOver and Switch Control: the user hears a plain "Submit, button" and gets no
+# response. This is a port of the SwiftSyntax ButtonDisabledStateRule, so the two agree.
+#
+# Looks disabled (anywhere in the Button, its label closure or its modifiers):
+#   - `.opacity(...)` holding a conditional dim: `.opacity(valid ? 1 : 0.5)`;
+#   - `.foregroundColor` / `.foregroundStyle` / `.background` / `.tint` / `.accentColor` / `.fill`
+#     holding a ternary with a gray, `.secondary` or `disabled` branch;
+#   - `.allowsHitTesting(false)`, or any condition other than a literal `true`.
+# Accepted as defined: `.disabled(...)` on the button or on any container around it, or
+# `.notEnabled` in an `.accessibilityAddTraits`.
+# Not a disabled look: a ternary whose condition is about another state (pressed, highlighted,
+# selected, focused, hovered, colour scheme, scene phase, or an existing isEnabled).
+# A fixed `.opacity(0.4)` with no condition is NOT reported by this rule, and neither is a
+# custom ButtonStyle that ignores isEnabled.
+
+DIM_COLOR_RE = re.compile(
+    r'\.(?:gray|grey|lightGray|darkGray|systemGray[2-6]?|secondary|tertiary|quaternary|'
+    r'secondaryLabel|tertiaryLabel|quaternaryLabel|placeholderText)\b|[dD]isabled')
+DIM_NOISE_WORDS = ("pressed", "highlight", "select", "focus", "hover", "colorscheme",
+                   "dark", "scenephase", "isenabled")
+DIM_COLOR_MODIFIERS = {"foregroundColor", "foregroundStyle", "background", "tint", "accentColor", "fill"}
+PARTIAL_ALPHA_RE = re.compile(r'^\d[\d_]*\.\d[\d_]*$')
+MODIFIER_CALL_RE = re.compile(r'\.([A-Za-z_]\w*)\s*\(')
+BUTTON_CALL_RE = re.compile(r'(?<![\w.])Button\s*[({]')
+TYPE_KEYWORD_BEFORE_RE = re.compile(r'(?:struct|class|enum|extension|func|protocol|typealias)\s+$')
+
+
+def _scan_text(text):
+    """(source, mask) of equal length. `source` has comments blanked; `mask` also has every string
+    literal replaced by filler, so brackets, `?` and `:` found in `mask` are real code."""
+    src, mask = list(text), list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                src[k] = mask[k] = " "
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            for k in range(i, j):
+                if text[k] != "\n":
+                    src[k] = mask[k] = " "
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"' and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            for k in range(i, j):
+                if text[k] != "\n":
+                    mask[k] = "S"
+            i = j
+        else:
+            i += 1
+    return "".join(src), "".join(mask)
+
+
+def _is_ternary_mark(mask, i):
+    """`?` written as the ternary operator, with space on both sides (not `x?.y`, `x ?? y`)."""
+    return (mask[i] == "?" and i > 0 and mask[i - 1].isspace()
+            and i + 1 < len(mask) and mask[i + 1].isspace())
+
+
+def _ternary_spans(mask):
+    """(cond_start, question, colon, end) for every ternary in `mask`, nested ones included."""
+    spans, n = [], len(mask)
+    for q in range(n):
+        if not _is_ternary_mark(mask, q):
+            continue
+        depth, j = 0, q - 1
+        while j >= 0:
+            c = mask[j]
+            if c in ")]}":
+                depth += 1
+            elif c in "([{":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and c in ",:":
+                break
+            j -= 1
+        cond_start = j + 1
+        depth, nest, k = 0, 0, q + 1
+        while k < n:
+            c = mask[k]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                if _is_ternary_mark(mask, k):
+                    nest += 1
+                elif c == ":":
+                    if nest == 0:
+                        break
+                    nest -= 1
+            k += 1
+        colon = k
+        depth, e = 0, colon + 1
+        while e < n:
+            c = mask[e]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                break
+            e += 1
+        if colon < n:
+            spans.append((cond_start, q, colon, e))
+    return spans
+
+
+def _is_partial_alpha(expr):
+    expr = expr.strip()
+    if not PARTIAL_ALPHA_RE.match(expr):
+        return False
+    return 0 < float(expr.replace("_", "")) < 1
+
+
+def _call_arguments(src, mask, open_idx):
+    close = matching_close(mask, open_idx)
+    return (None, None) if close is None else (close, src[open_idx + 1:close])
+
+
+def _expr_dims(expr, numeric):
+    """A dimmed look: a partial alpha (numeric slots), a gray / disabled colour, or a colour made
+    translucent with `.opacity(0.5)` / `.withAlphaComponent(0.5)`."""
+    if numeric and _is_partial_alpha(expr):
+        return True
+    if DIM_COLOR_RE.search(expr):
+        return True
+    _, expr_mask = _scan_text(expr)
+    for m in MODIFIER_CALL_RE.finditer(expr_mask):
+        if m.group(1) in ("opacity", "withAlphaComponent"):
+            close, args = _call_arguments(expr, expr_mask, m.end() - 1)
+            if close is not None and _is_partial_alpha(args.split(",")[0]):
+                return True
+    return False
+
+
+def has_dimming_ternary(src, mask, numeric):
+    """A ternary in the text with a dimmed branch and a condition about something other than
+    another state."""
+    for cs, q, colon, end in _ternary_spans(mask):
+        condition = src[cs:q].lower()
+        if any(word in condition for word in DIM_NOISE_WORDS):
+            continue
+        if _expr_dims(src[q + 1:colon], numeric) or _expr_dims(src[colon + 1:end], numeric):
+            return True
+    return False
+
+
+def _chain_calls(src, mask, start):
+    """(name, args, end) for each `.name(...)` modifier written straight after `start`."""
+    calls, i, n = [], start, len(mask)
+    while True:
+        m = re.match(r'\s*\.([A-Za-z_]\w*)', mask[i:])
+        if not m:
+            return calls, i
+        j, args = i + m.end(), ""
+        if j < n and mask[j] == "(":
+            close, args = _call_arguments(src, mask, j)
+            if close is None:
+                return calls, i
+            j = close + 1
+        t = re.match(r'[ \t]*\{', mask[j:])
+        if t:
+            close = matching_close(mask, j + t.end() - 1)
+            if close is None:
+                return calls, i
+            j = close + 1
+        calls.append((m.group(1), args, j))
+        i = j
+
+
+def _button_construct_end(mask, start):
+    """End of `Button(...)` plus its trailing closures (action, `label: { }`)."""
+    n = len(mask)
+    i = start + len("Button")
+    while i < n and mask[i].isspace():
+        i += 1
+    if i < n and mask[i] == "(":
+        close = matching_close(mask, i)
+        if close is None:
+            return None
+        i = close + 1
+    while True:
+        m = re.match(r'\s*(?:[A-Za-z_]\w*\s*:\s*)?\{', mask[i:])
+        if not m:
+            return i
+        close = matching_close(mask, i + m.end() - 1)
+        if close is None:
+            return None
+        i = close + 1
+
+
+def _container_disables(src, mask, start):
+    """`.disabled(...)` on any container the button sits in: `VStack { Button }.disabled(x)`."""
+    depth = 0
+    for j in range(start - 1, -1, -1):
+        c = mask[j]
+        if c == "}":
+            depth += 1
+        elif c == "{":
+            if depth:
+                depth -= 1
+                continue
+            close = matching_close(mask, j)
+            if close is not None and any(name == "disabled"
+                                         for name, _, _ in _chain_calls(src, mask, close + 1)[0]):
+                return True
+    return False
+
+
+def check_swiftui_button_disabled_state(files):
+    findings = []
+    for path in files:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in raw or "Button" not in raw:
+            continue
+        src, mask = _scan_text(raw)
+        lines = raw.splitlines()
+        seen = set()
+        for m in BUTTON_CALL_RE.finditer(mask):
+            if TYPE_KEYWORD_BEFORE_RE.search(mask[max(0, m.start() - 12):m.start()]):
+                continue
+            construct_end = _button_construct_end(mask, m.start())
+            if construct_end is None:
+                continue
+            calls, span_end = _chain_calls(src, mask, construct_end)
+            span_src, span_mask = src[m.start():span_end], mask[m.start():span_end]
+
+            reason = None
+            defined = False
+            for cm in MODIFIER_CALL_RE.finditer(span_mask):
+                name = cm.group(1)
+                close, args = _call_arguments(span_src, span_mask, cm.end() - 1)
+                if close is None:
+                    continue
+                args_mask = span_mask[cm.end():close]
+                if name == "disabled" or (name == "accessibilityAddTraits" and "notEnabled" in args):
+                    defined = True
+                elif reason is None and name == "allowsHitTesting":
+                    if args.split(",")[0].strip() != "true":
+                        reason = f"touches are blocked with .allowsHitTesting({args.strip()})"
+                elif reason is None and name == "opacity" and has_dimming_ternary(args, args_mask, True):
+                    reason = f"it is dimmed conditionally with .opacity({' '.join(args.split())})"
+                elif reason is None and name in DIM_COLOR_MODIFIERS and \
+                        has_dimming_ternary(args, args_mask, False):
+                    reason = f"its .{name}(...) switches to a gray colour conditionally"
+            if reason is None or defined or _container_disables(src, mask, m.start()):
+                continue
+
+            src_hit = re.search(r'\.srcLine\s*\(', span_src)
+            if src_hit:
+                anchor = src[:m.start() + src_hit.start()].count("\n")
+            elif not _file_tags_itself(lines):
+                anchor = src[:m.start()].count("\n")
+            else:
+                continue
+            if anchor in seen:
+                continue
+            seen.add(anchor)
+            first = lines[src[:m.start()].count("\n")]
+            label = QUOTED_LABEL_RE.search(first) or ACCESSIBILITY_LABEL_RE.search(span_src)
+            findings.append({
+                "check": "SWIFTUI_BUTTON_STATE_NOT_DEFINED", "severity": "FAIL", "file": path,
+                "line": anchor + 1, "element": label.group(1) if label else "",
+                "detail": f"the button looks disabled ({reason}) but has no .disabled(...), so VoiceOver "
+                          "and Switch Control still treat it as an enabled button",
+            })
+    return findings
+
+
+# MARK: - BB40079 for UIKit: disabled state of a UIButton not defined
+#
+#   UIKIT_BUTTON_STATE_NOT_DEFINED   FAIL   BB40079   (WCAG 4.1.2 Name, Role, Value, A)
+#
+# The UIKit half of the same SwiftSyntax ButtonDisabledStateRule the SwiftUI check ports. A
+# `UIButton` (or a subclass declared in the file) that LOOKS disabled without `isEnabled`:
+#   - `alpha = 0.5`, or a gray / dimmed `backgroundColor`, `tintColor` or
+#     `setTitleColor(_, for: .normal)`, when conditional (inside an `if`, or a ternary);
+#   - `isUserInteractionEnabled = false` (or any value other than `true`).
+# Accepted as defined, anywhere in the same type: `button.isEnabled = ...` (also `$0.isEnabled`
+# in a forEach, or through a `for` loop over the button), `.notEnabled` in its
+# `accessibilityTraits`, a `configurationUpdateHandler`, or an `isEnabled` override in a button
+# subclass. Conditions about pressed / highlighted / selected / focused / hovered / colour scheme /
+# an existing isEnabled are state styling, not a disabled look.
+#
+# The finding is anchored where the button is declared (`.srcLine()`-tagged, or the declaration
+# line in a file that tags nothing), the identity a live UIButton carries as "src:<file>:<line>".
+
+SCOPE_RE = re.compile(r'\b(class|struct|enum|extension)\s+([A-Za-z_][\w.]*)([^{;]*)\{')
+NOT_A_TYPE_NAME = {"func", "var", "let", "init", "subscript", "deinit", "typealias", "protocol"}
+FUNC_RE = re.compile(r'\bfunc\s+[^\s(<{]+\s*(?:<[^>{]*>)?\s*\(')
+INIT_RE = re.compile(r'\binit\s*[?!]?\s*\(')
+BINDING_RE = re.compile(r'\b(?:let|var)\s+([A-Za-z_]\w*)\s*(?::\s*([^=\n{;]+))?')
+CONSTRUCTION_RE = re.compile(r'\s*=\s*([A-Za-z_]\w*)\s*(?:\(|\.\s*[A-Za-z_]\w*\s*\()')
+ASSIGNMENT_RE = re.compile(r'(?<![\w.$])([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*=(?!=)')
+SET_TITLE_COLOR_RE = re.compile(r'(?<![\w.])((?:self\s*\.\s*)?[A-Za-z_]\w*)\s*\.\s*setTitleColor\s*\(')
+FOR_IN_RE = re.compile(r'\bfor\s+([A-Za-z_]\w*)\s+in\s+([^{]*)\{')
+IF_RE = re.compile(r'(?<![\w.#])if\b')
+DECL_KEYWORD_BEFORE_RE = re.compile(r'\b(?:let|var)\s+$')
+UIKIT_COLOR_MEMBERS = {"backgroundColor", "tintColor"}
+
+
+def _strip_optional(type_text):
+    type_text = type_text.strip()
+    while type_text[-1:] in ("?", "!"):
+        type_text = type_text[:-1].rstrip()
+    return type_text
+
+
+def _type_scopes(mask):
+    """(kind, name, parents, open, close) for every class / struct / enum / extension body."""
+    scopes = []
+    for m in SCOPE_RE.finditer(mask):
+        name = m.group(2)
+        if name in NOT_A_TYPE_NAME:
+            continue
+        rest = re.sub(r'\bwhere\b.*', "", m.group(3))
+        rest = re.sub(r'<[^<>]*>', "", rest)
+        parents = [p.strip() for p in rest.split(":", 1)[1].split(",")] if ":" in rest else []
+        close = matching_close(mask, m.end() - 1)
+        if close is not None:
+            scopes.append((m.group(1), name, parents, m.end() - 1, close))
+    return scopes
+
+
+def _innermost(spans, pos):
+    best = None
+    for span in spans:
+        if span[-2] < pos < span[-1] and (best is None or span[-2] > best[-2]):
+            best = span
+    return best
+
+
+def _if_extent(mask, start):
+    """(condition text, end offset) of the `if` chain at `start`, else-if / else branches included."""
+    i, depth, n = start + 2, 0, len(mask)
+    while i < n:
+        c = mask[i]
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif c == "{" and depth <= 0:
+            break
+        i += 1
+    if i >= n:
+        return None
+    condition = mask[start + 2:i]
+    close = matching_close(mask, i)
+    if close is None:
+        return None
+    end = close + 1
+    while True:
+        m = re.match(r'\s*else\b\s*', mask[end:])
+        if not m:
+            return condition, end
+        j = end + m.end()
+        if mask.startswith("{", j):
+            close = matching_close(mask, j)
+            return condition, (end if close is None else close + 1)
+        if re.match(r'if\b', mask[j:]):
+            nested = _if_extent(mask, j)
+            return condition, (end if nested is None else nested[1])
+        return condition, end
+
+
+def _statement_end(mask, start):
+    """End of the expression that begins at `start`: the first newline at depth 0 that does not
+    continue it (a leading `?`, `:`, `.`, `&&`, `||` or operator on the next line, or a trailing one)."""
+    depth, i, n = 0, start, len(mask)
+    while i < n:
+        c = mask[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif c == ";" and depth == 0:
+            return i
+        elif c == "\n" and depth == 0:
+            tail = mask[start:i].rstrip()
+            following = mask[i:].lstrip()
+            if tail[-1:] in ("?", ":", "&", "|", "+", ",") or \
+                    (following[:1] in ("?", ":", ".", "&", "|") and not following.startswith("//")):
+                i += 1
+                continue
+            return i
+        i += 1
+    return n
+
+
+def _split_top_level(text, sep=","):
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+class _UIKitButtonScan:
+    """One file's UIKit button facts: which symbols are buttons, which assignments make one look
+    disabled, and which define its state. Offsets are into the comment-blanked source."""
+
+    def __init__(self, raw):
+        self.src, self.mask = _scan_text(raw)
+        self.scopes = _type_scopes(self.mask)
+        self.button_types = self._button_types()
+        self.funcs = self._function_bodies()
+        self.ifs = self._ifs()
+        self.symbols = {}            # name -> offset of its declaration
+        self._collect_symbols()
+        self.looks = {}              # (type, symbol) -> (offset, reason)
+        self.defined = set()
+        self.defined_for_all = set()
+        self._walk()
+
+    # -- declarations ------------------------------------------------------------------------
+    def _button_types(self):
+        types = {"UIButton"}
+        classes = [(n, ps) for kind, n, ps, _, _ in self.scopes if kind == "class"]
+        changed = True
+        while changed:
+            changed = False
+            for name, parents in classes:
+                if name not in types and types.intersection(parents):
+                    types.add(name)
+                    changed = True
+        return types
+
+    def _function_bodies(self):
+        bodies = []
+        for m in FUNC_RE.finditer(self.mask):
+            close = matching_close(self.mask, m.end() - 1)
+            if close is None:
+                continue
+            gap_end = self.mask.find("{", close)
+            if gap_end < 0:
+                continue
+            if re.search(r'\bfunc\b|\bvar\b|\blet\b|;|\}', self.mask[close:gap_end]):
+                continue
+            body_close = matching_close(self.mask, gap_end)
+            if body_close is not None:
+                bodies.append((gap_end, body_close))
+        return bodies
+
+    def _ifs(self):
+        found = []
+        for m in IF_RE.finditer(self.mask):
+            extent = _if_extent(self.mask, m.start())
+            if extent:
+                found.append((extent[0], m.start(), extent[1]))
+        return found
+
+    def _collect_symbols(self):
+        for m in BINDING_RE.finditer(self.mask):
+            name, annotation = m.group(1), m.group(2)
+            if annotation and _strip_optional(annotation) in self.button_types:
+                self.symbols.setdefault(name, m.start())
+                continue
+            construction = CONSTRUCTION_RE.match(self.mask, m.end())
+            if construction and construction.group(1) in self.button_types:
+                self.symbols.setdefault(name, m.start())
+        for rx in (FUNC_RE, INIT_RE):
+            for m in rx.finditer(self.mask):
+                close = matching_close(self.mask, m.end() - 1)
+                if close is None:
+                    continue
+                for param in _split_top_level(self.mask[m.end():close]):
+                    pm = re.match(r'\s*([A-Za-z_]\w*)(?:\s+([A-Za-z_]\w*))?\s*:\s*(?:inout\s+)?([^=]+)', param)
+                    if pm and _strip_optional(pm.group(3)) in self.button_types:
+                        self.symbols.setdefault(pm.group(2) or pm.group(1), m.start())
+
+    # -- scope helpers -----------------------------------------------------------------------
+    def type_name(self, pos):
+        scope = _innermost(self.scopes, pos)
+        return scope[1] if scope else ""
+
+    def in_button_subclass(self, pos):
+        scope = _innermost(self.scopes, pos)
+        return bool(scope) and scope[0] == "class" and scope[1] in self.button_types
+
+    def symbols_for(self, base, pos, aliases):
+        """Button symbol(s) that `base` (list of dotted parts, or None) names at `pos`."""
+        if base is None:
+            return ["self"] if self.in_button_subclass(pos) else []
+        if len(base) == 1:
+            name = base[0]
+            if name == "self":
+                return ["self"] if self.in_button_subclass(pos) else []
+            if name in aliases:
+                return sorted(aliases[name])
+            return [name] if name in self.symbols else []
+        if len(base) == 2 and base[0] == "self" and base[1] in self.symbols:
+            return [base[1]]
+        return []
+
+    def looks_dimmed(self, rhs_src, rhs_mask, pos, numeric):
+        if has_dimming_ternary(rhs_src, rhs_mask, numeric):
+            return True
+        if not _expr_dims(rhs_src, numeric):
+            return False
+        func = _innermost([(o, c) for o, c in self.funcs], pos)
+        floor = func[0] if func else -1
+        return any(start > floor and start < pos < end
+                   and not any(w in condition.lower() for w in DIM_NOISE_WORDS)
+                   for condition, start, end in self.ifs)
+
+    # -- the walk ------------------------------------------------------------------------------
+    def _walk(self):
+        events = []
+        for m in FOR_IN_RE.finditer(self.mask):
+            events.append((m.start(), "for", m))
+        for m in ASSIGNMENT_RE.finditer(self.mask):
+            if DECL_KEYWORD_BEFORE_RE.search(self.mask[max(0, m.start() - 8):m.start()]):
+                continue
+            events.append((m.start(), "assign", m))
+        for m in SET_TITLE_COLOR_RE.finditer(self.mask):
+            events.append((m.start(), "title", m))
+        events.sort(key=lambda e: e[0])
+
+        aliases = {}
+        for pos, kind, m in events:
+            if kind == "for":
+                mentioned = {s for s in self.symbols
+                             if re.search(r'\b' + re.escape(s) + r'\b', self.src[m.start(2):m.end(2)])}
+                if mentioned:
+                    aliases[m.group(1)] = mentioned
+            elif kind == "assign":
+                self._assignment(pos, m, aliases)
+            else:
+                self._title_color(pos, m, aliases)
+
+        for decl in re.finditer(r'\b(?:let|var)\s+isEnabled\b', self.mask):
+            scope = _innermost(self.scopes, decl.start())
+            if scope and scope[1] in self.button_types:
+                self.defined.add((scope[1], "self"))
+
+    def _assignment(self, pos, m, aliases):
+        parts = [p.strip() for p in m.group(1).split(".")]
+        member, base = parts[-1], (parts[:-1] or None)
+        rhs_start = m.end()
+        rhs_end = _statement_end(self.mask, rhs_start)
+        rhs_src, rhs_mask = self.src[rhs_start:rhs_end], self.mask[rhs_start:rhs_end]
+        type_name = self.type_name(pos)
+
+        if member == "isEnabled" and base and len(base) == 1 and base[0].startswith("$"):
+            self.defined_for_all.add(type_name)
+            return
+        for symbol in self.symbols_for(base, pos, aliases):
+            key = (type_name, symbol)
+            if member in ("isEnabled", "configurationUpdateHandler"):
+                self.defined.add(key)
+            elif member == "accessibilityTraits":
+                if "notEnabled" in rhs_src:
+                    self.defined.add(key)
+            elif member == "isUserInteractionEnabled":
+                if rhs_src.strip() != "true":
+                    self._look(key, pos, f"isUserInteractionEnabled is set to {' '.join(rhs_src.split())}")
+            elif member == "alpha":
+                if self.looks_dimmed(rhs_src, rhs_mask, pos, True):
+                    self._look(key, pos, f"alpha is set to a dimmed value ({' '.join(rhs_src.split())})")
+            elif member in UIKIT_COLOR_MEMBERS:
+                if self.looks_dimmed(rhs_src, rhs_mask, pos, False):
+                    self._look(key, pos, f"{member} is set to a dimmed colour ({' '.join(rhs_src.split())})")
+
+    def _title_color(self, pos, m, aliases):
+        open_idx = m.end() - 1
+        close = matching_close(self.mask, open_idx)
+        if close is None:
+            return
+        args = _split_top_level(self.src[open_idx + 1:close])
+        if not args:
+            return
+        if any(re.match(r'\s*for\s*:', a) and "disabled" in a for a in args[1:]):
+            return
+        color_src = args[0]
+        color_mask = self.mask[open_idx + 1:open_idx + 1 + len(color_src)]
+        if not self.looks_dimmed(color_src, color_mask, pos, False):
+            return
+        base = [p.strip() for p in m.group(1).split(".")]
+        for symbol in self.symbols_for(base, pos, aliases):
+            self._look((self.type_name(pos), symbol), pos,
+                       f"its title colour is set to a dimmed colour ({' '.join(color_src.split())})")
+
+    def _look(self, key, pos, reason):
+        if key not in self.looks or pos < self.looks[key][0]:
+            self.looks[key] = (pos, reason)
+
+    def undefined_looks(self):
+        return [(key, pos, reason) for key, (pos, reason) in self.looks.items()
+                if key not in self.defined and key[0] not in self.defined_for_all]
+
+
+def check_uikit_button_disabled_state(files):
+    findings = []
+    for path in files:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        if "UIButton" not in raw:
+            continue
+        scan = _UIKitButtonScan(raw)
+        lines = raw.splitlines()
+        tags_itself = any(SRC_LINE_CALL_RE.search(l) for l in lines if not l.lstrip().startswith("//"))
+        seen = set()
+        for (type_name, symbol), pos, reason in sorted(scan.undefined_looks(), key=lambda r: r[1]):
+            if symbol == "self":
+                anchors = instantiation_src_lines(lines, type_name)
+            else:
+                decl_line = scan.src[:scan.symbols[symbol]].count("\n")
+                # Only a tag on this declaration's own statement: the next declaration's
+                # `.srcLine()` a line below belongs to a different button.
+                anchor = next((idx for idx, l in modifier_chain_window(lines, decl_line)
+                               if SRC_LINE_CALL_RE.search(l)), None)
+                if anchor is None and not tags_itself:
+                    anchor = decl_line
+                anchors = [] if anchor is None else [anchor]
+            name = symbol if symbol != "self" else type_name
+            for anchor in anchors:
+                if anchor in seen:
+                    continue
+                seen.add(anchor)
+                findings.append({
+                    "check": "UIKIT_BUTTON_STATE_NOT_DEFINED", "severity": "FAIL", "file": path,
+                    "line": anchor + 1, "element": name,
+                    "detail": f"{name} looks disabled ({reason}) but its isEnabled is never set and "
+                              ".notEnabled is never assigned, so VoiceOver and Switch Control still treat it "
+                              "as an enabled button",
+                })
+    return findings
 
 
 def check_swiftui_new_rules(files):
@@ -4743,6 +5401,8 @@ def main():
         + check_focus_ring_contrast(files)
         + check_swiftui_inline_link_colour(files)
         + check_swiftui_new_rules(files)
+        + check_swiftui_button_disabled_state(files)
+        + check_uikit_button_disabled_state(files)
         + check_swiftui_batch2_rules(files)
         + check_swiftui_batch3_rules(files)
         + check_swiftui_batch4_rules(files)
