@@ -3654,14 +3654,14 @@ def check_swiftui_inline_link_colour(files):
 
 # MARK: - Role trait, state trait, button, form label, custom action, pointer cancellation
 #
-# BB40274 / BB40275 / BB40277 / BB40001 / BB40034 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
+# BB40274 / BB40275 / BB40277 / BB40001 / BB40093 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
 # Every finding is anchored at the construct's `.srcLine()` and consumed by SourceRuleFindingsWorkflow.
 #
 #   SWIFTUI_NATIVE_ROLE_MISMATCH     FAIL      BB40274
 #   SWIFTUI_NATIVE_ROLE_OK           PASS      BB40275
 #   SWIFTUI_NATIVE_STATE_OK          PASS      BB40277
 #   SWIFTUI_BUTTON_NOT_INTERACTIVE   VALIDATE  BB40001
-#   SWIFTUI_PLACEHOLDER_ONLY_FIELD   FAIL      BB40034
+#   SWIFTUI_FIELD_NO_VISIBLE_LABEL   FAIL      BB40093
 #   SWIFTUI_GESTURE_NO_CUSTOM_ACTION FAIL      BB40190
 #   SWIFTUI_GESTURE_CUSTOM_ACTION    PASS      BB40191
 #   SWIFTUI_TOUCH_DOWN_ACTION        FAIL      BB40136
@@ -3683,7 +3683,6 @@ COMPLEX_GESTURE_RE = re.compile(r'\b(?:DragGesture|MagnificationGesture|Rotation
 ZERO_DURATION_RE = re.compile(r'minimumDuration\s*:\s*0(?:\.0*)?\s*[,)]')
 ZERO_DISTANCE_RE = re.compile(r'minimumDistance\s*:\s*0(?:\.0*)?\s*[,)]')
 TOUCH_UP_RE = re.compile(r'\.onTapGesture\b|\bTapGesture\s*\(')
-PLACEHOLDER_FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(\s*"([^"]*)"')
 
 
 # XCTest-only rules, switched on by `--xctest`. Off (the default) the output is exactly what
@@ -3811,14 +3810,13 @@ def check_swiftui_new_rules(files):
                             "button action runs when the touch is released, so it can be cancelled")
 
                 if kind in ("TextField", "SecureField"):
-                    pm = PLACEHOLDER_FIELD_RE.match(line)
                     window2 = modifier_chain_window(lines, i, max_lines=60)
                     anchor2 = _first_src(window2, lines)
-                    if pm and pm.group(2) and anchor2 is not None:
-                        chain2 = "\n".join(l for _, l in window2)
-                        if not re.search(r'\.accessibilityLabel\s*\(', chain2) and not _labelled_above(lines, i):
-                            add("SWIFTUI_PLACEHOLDER_ONLY_FIELD", "FAIL", anchor2, pm.group(2),
-                                f"placeholder '{pm.group(2)}' is the only name for this field — no visible label")
+                    # An .accessibilityLabel names the field for VoiceOver only, so it does not
+                    # count as a visible label, and neither does the placeholder.
+                    if anchor2 is not None and not _labelled_above(lines, i):
+                        add("SWIFTUI_FIELD_NO_VISIBLE_LABEL", "FAIL", anchor2, name,
+                            f"{kind} has no visible text label above or beside it")
                 continue
 
             if TOUCH_UP_RE.search(line):
