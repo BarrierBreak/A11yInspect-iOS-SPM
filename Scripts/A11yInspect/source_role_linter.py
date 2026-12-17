@@ -4980,7 +4980,7 @@ TEXT_VAR_RE = re.compile(r'^\s*Text\s*\(\s*([A-Za-z_]\w*)\s*\)')
 ERROR_PHRASE_RE = re.compile(
     r"\b(?:errors?|invalid|required|must|cannot|can['’]t|failed|incorrect|wrong|missing|expired|mismatch|not valid|"
     r"(?:do|does|did)(?: not|n['’]t) match|not (?:found|recogni[sz]ed|available|allowed)|already (?:in use|taken|registered|exists)|"
-    r"too (?:short|long|weak)|(?:enter|provide|choose|select) a valid)\b", re.IGNORECASE)
+    r"too (?:short|long|weak)|(?:enter|provide|choose|select) a valid|could(?: not|n['’]t)|unable to|declined|unsuccessful)\b", re.IGNORECASE)
 ERROR_NAME_RE = re.compile(r'(?:error|invalid)(?!Color|Colour|Font|Style|Icon|Image|View\b|Count|Code)|validationMessage', re.IGNORECASE)
 # Words that state a rule as often as an error ("Password must be 8 characters"), and captions
 # that only mark a field as required.
@@ -5296,9 +5296,20 @@ def _swiftui_errors(lines, code, files=(), any_view=False):
             bound = _bound_error(lines, i, name) if "." not in shown_name else None
             if bound and (ERROR_NAME_RE.search(bound) or not ERROR_NAME_RE.search(name)):
                 name = bound
-            if bound or ERROR_NAME_RE.search(name):
+            if bound or ERROR_NAME_RE.search(name) or _holds_error(code, shown_name, files):
                 out.append((i, name, "", False))
     return out
+
+
+def _holds_error(code, shown_name, files):
+    """Whether code puts an error in a variable not named for one, such as a status line or toast."""
+    *owner, name = shown_name.split(".")
+    kind = _model_type(code, owner[-1]) if owner and owner[-1] != "self" else None
+    source = _source_of(kind, files, "class|struct|actor|extension") if kind else code
+    return any(ERROR_PHRASE_RE.search(WEAK_ERROR_RE.sub("", w))
+               for m in re.finditer(r'(?<![\w])' + re.escape(name) + r'[?!]?\s*=(?!=)', source)
+               if not re.search(r'\b(?:let|var)\s+$', source[:m.start()][-12:])
+               for w in ERROR_STRING_RE.findall(_expression(source, m.end())))
 
 
 def _says_error(source, name, wording):
@@ -5551,6 +5562,8 @@ def swiftui_error_suggestions(lines, text, files=()):
                 kind = _model_type(code, owner)
                 if kind:
                     messages += _messages_in(name, _source_of(kind, files, "class|struct|actor|extension"), files)
+            if not ERROR_NAME_RE.search(name):  # a status line has ordinary messages too
+                messages = [m for m in messages if ERROR_PHRASE_RE.search(m)]
         out += [(i, window, m) for m in _unique(messages) if _suggests(m)]
     return out
 
@@ -5691,6 +5704,8 @@ def _label_messages(label, texts, parts, body, files, shared):
         args = _err_args(body, m.end())
         if re.search(r'(?<![\w.])' + re.escape(label) + r'\b', args):
             found += ERROR_STRING_RE.findall(args)
+    if not ERROR_NAME_RE.search(label):  # a status line has ordinary messages too
+        found = [m for m in found if ERROR_PHRASE_RE.search(m)]
     return [m for m in _unique(found) if _suggests(m)]
 
 
@@ -5772,7 +5787,10 @@ def check_uikit_error_not_announced(files):
                     if any(_field_says(part, label, t) for t in texts):
                         spoken.setdefault(label, "\n".join(texts))
                         continue
-                    if worded or (ERROR_NAME_RE.search(label) and (texts or reveals or passed)):
+                    # Written when the screen is set up and shown later: an error by its words, whatever its name.
+                    written = reveals and any(ERROR_PHRASE_RE.search(WEAK_ERROR_RE.sub("", w))
+                                              for t in re.findall(own + r'\.text\s*=(?!=)\s*([^\n;]*)', body) for w in ERROR_STRING_RE.findall(t))
+                    if worded or written or (ERROR_NAME_RE.search(label) and (texts or reveals or passed)):
                         shown[label] = "\n".join(([shown[label]] if label in shown else []) + texts)
             if not shown and not spoken:
                 continue
