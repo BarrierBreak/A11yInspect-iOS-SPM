@@ -104,7 +104,6 @@ of a Fail, for the same reason.
 Usage:
     python3 source_role_linter.py <directory-or-file> [...]
 """
-import functools
 import json
 import re
 import sys
@@ -2781,7 +2780,6 @@ def check_swiftui_text_clipping(files):
 #
 #   SWIFTUI_HIDDEN_INTERACTIVE  Button/Toggle/Slider/... hidden — unreachable, a Fail
 #   SWIFTUI_HIDDEN_CONTENT      Text/Label/described Image hidden — may be right, a Validate
-#   SWIFTUI_TAB_HIDDEN          a segmented Picker hidden — a tab control, so a person confirms it
 #
 # Only a literal `true` counts; `.accessibilityHidden(someFlag)` is decided at runtime.
 
@@ -2793,7 +2791,6 @@ INTERACTIVE_VIEW_RE = re.compile(
 CONTENT_VIEW_RE = re.compile(r'^\s*(?:Text|Label|Image)\b')
 CONTAINER_VIEW_RE = re.compile(
     r'^\s*(?:VStack|HStack|ZStack|Group|Section|LazyVStack|LazyHStack|ScrollView|List|Form)\b')
-SEGMENTED_PICKER_RE = re.compile(r'\.pickerStyle\s*\(\s*(?:\.segmented|SegmentedPickerStyle\s*\(\s*\))\s*\)')
 ACCESSIBILITY_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*"([^"]*)"')
 
 
@@ -2871,17 +2868,7 @@ def check_swiftui_hidden_from_screen_reader(files):
 
             where = ("marked .accessibilityHidden(true)" if own
                      else "inside a container marked .accessibilityHidden(true)")
-            if stripped.startswith("Picker") and SEGMENTED_PICKER_RE.search(modifiers_at_depth_zero(window)):
-                claimed.append((window[0][0], window[-1][0]))
-                findings.append({
-                    "check": "SWIFTUI_TAB_HIDDEN",
-                    "severity": "VALIDATE",
-                    "file": path,
-                    "line": anchor + 1,
-                    "element": named,
-                    "detail": f"tab control is {where} — confirm a screen-reader user can switch tabs another way",
-                })
-            elif interactive:
+            if interactive:
                 claimed.append((window[0][0], window[-1][0]))
                 findings.append({
                     "check": "SWIFTUI_HIDDEN_INTERACTIVE",
@@ -3665,16 +3652,14 @@ def check_swiftui_inline_link_colour(files):
     return findings
 
 
-# MARK: - Role trait, state trait, button, form label, custom action, pointer cancellation
+# MARK: - State trait, button, form label, custom action, pointer cancellation
 #
-# BB40274 / BB40275 / BB40277 / BB40001 / BB40093 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
+# BB40277 / BB40001 / BB40034 / BB40190 / BB40191 / BB40136 / BB40137 for SwiftUI.
 # Every finding is anchored at the construct's `.srcLine()` and consumed by SourceRuleFindingsWorkflow.
 #
-#   SWIFTUI_NATIVE_ROLE_MISMATCH     FAIL      BB40274
-#   SWIFTUI_NATIVE_ROLE_OK           PASS      BB40275
 #   SWIFTUI_NATIVE_STATE_OK          PASS      BB40277
 #   SWIFTUI_BUTTON_NOT_INTERACTIVE   VALIDATE  BB40001
-#   SWIFTUI_FIELD_NO_VISIBLE_LABEL   FAIL      BB40093
+#   SWIFTUI_PLACEHOLDER_ONLY_FIELD   FAIL      BB40034
 #   SWIFTUI_GESTURE_NO_CUSTOM_ACTION FAIL      BB40190
 #   SWIFTUI_GESTURE_CUSTOM_ACTION    PASS      BB40191
 #   SWIFTUI_TOUCH_DOWN_ACTION        FAIL      BB40136
@@ -3682,20 +3667,14 @@ def check_swiftui_inline_link_colour(files):
 
 NATIVE_CONTROL_RE = re.compile(
     r'^\s*(Button|Toggle|Slider|Stepper|TextField|SecureField|ProgressView|Picker|Link)\s*[\(\{]')
-REMOVE_TRAITS_RE = re.compile(r'\.accessibilityRemoveTraits\s*\(([^)]*)\)')
-ADD_TRAITS_RE = re.compile(r'\.accessibilityAddTraits\s*\(([^)]*)\)')
-NATIVE_OWN_TRAITS = {
-    "Button": (".isButton",), "Toggle": (".isToggle", ".isButton"), "Slider": (".isAdjustable",),
-    "Stepper": (".isAdjustable",), "Link": (".isLink",), "Picker": (".isButton",),
-}
 INTERACTIVE_KINDS = ("Button", "Toggle", "Slider", "Stepper", "Picker", "Link", "TextField", "SecureField")
-NON_ROLE_KINDS_BUTTON_ILLEGAL = ("TextField", "SecureField", "ProgressView", "Slider")
 GESTURE_TRIGGER_RE = re.compile(
     r'\.(?:gesture|simultaneousGesture|highPriorityGesture)\s*\(|\.onLongPressGesture\b')
 COMPLEX_GESTURE_RE = re.compile(r'\b(?:DragGesture|MagnificationGesture|RotationGesture|LongPressGesture)\b')
 ZERO_DURATION_RE = re.compile(r'minimumDuration\s*:\s*0(?:\.0*)?\s*[,)]')
 ZERO_DISTANCE_RE = re.compile(r'minimumDistance\s*:\s*0(?:\.0*)?\s*[,)]')
 TOUCH_UP_RE = re.compile(r'\.onTapGesture\b|\bTapGesture\s*\(')
+PLACEHOLDER_FIELD_RE = re.compile(r'^\s*(TextField|SecureField)\s*\(\s*"([^"]*)"')
 
 
 # XCTest-only rules, switched on by `--xctest`. Off (the default) the output is exactly what
@@ -3747,200 +3726,14 @@ def _chain_before(lines, i, max_back=12):
     return "\n".join(out)
 
 
-FORM_FIELD_RE = re.compile(r'^\s*(TextField|SecureField|TextEditor|Toggle|Slider)\s*[\(\{]')
-FORM_CONTROL_RE = re.compile(
-    r'^\s*(?:TextField|SecureField|TextEditor|Toggle|Slider|Stepper|Picker|DatePicker|ColorPicker)\s*[\(\{]')
-VISIBLE_TEXT_RE = re.compile(r'\b(?:Text|Label)\s*\((?!\s*"")')
-
-
-def _code(line):
-    """The line without its string literals and trailing comment, so braces in them don't count."""
-    return re.sub(r'//.*', '', STRING_LITERAL_RE.sub('""', line))
-
-
-@functools.lru_cache(maxsize=200_000)
-def _net_depth(line):
-    code = _code(line)
-    return sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})")
-
-
-def _enclosing_opener(lines, i):
-    """Index of the line that opens the block line i sits directly in, or None."""
-    depth = 0
-    for j in range(i - 1, -1, -1):
-        depth += _net_depth(lines[j])
-        if depth > 0:
-            return j
-    return None
-
-
-def _without_prose(text):
-    """The source with block comments emptied and multi-line strings shortened, line numbers
-    kept: neither is code, so a brace in one must not count."""
-    def blank(m):
-        return ('"text"' if m.group(0).startswith('"') else "") + "\n" * m.group(0).count("\n")
-    return re.sub(r'""".*?"""|(?m:^[ \t]*)/\*.*?\*/', blank, text, flags=re.S)
-
-
-def _view_block_end(lines, start):
-    depth = 0
-    for j in range(start, len(lines)):
-        depth += _net_depth(lines[j])
-        if depth <= 0:
-            return j
-    return len(lines) - 1
-
-
-def _is_row(lines, opener):
-    return opener is not None and re.match(r'\s*HStack\b', lines[opener]) is not None
-
-
-def _says_something(source):
-    """Whether the first string literal in `source` has words of its own, not only a value put
-    in with `\\(...)`: "Font size \\(n)" names a slider, "\\(n)" only shows its value."""
-    start = source.find('"')
-    if start < 0:
-        return False
-    k, words = start + 1, ""
-    while k < len(source) and source[k] != '"':
-        if source.startswith("\\(", k):
-            depth, k = 1, k + 2
-            while k < len(source) and depth:
-                depth += {"(": 1, ")": -1}.get(source[k], 0)
-                k += 1
-            continue
-        words += source[k]
-        k += 1
-    return re.search(r'[^\W\d_]', words) is not None
-
-
-def _labelled_above(lines, i, name="", max_back=8):
-    """Whether a text label is on screen before the field at line i: a sibling written above or
-    beside it, a row of text above it, LabeledContent, or the title of a Section holding
-    nothing else to fill in, when that title says what the field is called. Follows the view
-    structure, so a label belonging to another field, or a placeholder laid over this one in a
-    ZStack, does not count."""
-    text_input = re.match(r'\s*(?:TextField|SecureField)\b', lines[i]) is not None
-    parent = _enclosing_opener(lines, i)
-    j, visited = i - 1, 0
-    while j >= 0 and visited < max_back:
-        line, st = lines[j], lines[j].strip()
-        if st == "" or st.startswith("//"):
-            j -= 1
-            continue
-        visited += 1
-        if j == parent:
-            if st.startswith("LabeledContent"):
-                return True
-            if st.startswith("Section"):
-                block = lines[j:_view_block_end(lines, j) + 1]
-                titled = re.match(r'\s*Section\s*\(\s*(?:header\s*:\s*Text\s*\(\s*)?"([^"]+)"', "\n".join(block)) \
-                    or re.search(r'header:\s*\{\s*(?:Text|Label)\s*\(\s*"([^"]+)"', "\n".join(block))
-                if not titled or sum(1 for l in block if FORM_CONTROL_RE.match(l)) != 1:
-                    return False
-                # "Invalid" over an email field is a heading, not its label.
-                title, name = titled.group(1).lower(), name.lower()
-                return not text_input if name == "" else name in title or title in name
-            # A row of the app's own, given its title: SettingRow(title: "Wi-Fi") { Toggle… }
-            if not text_input and re.match(r'[A-Z]\w*\s*\(\s*(?:(?:title|label|name|text)\s*:\s*)?"[^"]+"', st):
-                return True
-            if re.match(r'(?:(?:private|public|static|fileprivate|internal)\s+)*(?:var|func|struct)\b|@ViewBuilder', st):
-                return False
-            parent = _enclosing_opener(lines, j)
-            j -= 1
-            continue
-        if _net_depth(line) < 0:
-            # The end of something written over several lines: step over it as one sibling.
-            depth, k = _net_depth(line), j
-            while depth < 0 and k > 0:
-                k -= 1
-                depth += _net_depth(lines[k])
-            block = lines[k:j + 1]
-            opener = lines[k].strip()
-            j = k - 1
-            if opener.startswith("."):
-                continue  # a modifier of the sibling above
-            if any(FORM_CONTROL_RE.match(l) or NATIVE_CONTROL_RE.match(l) for l in block):
-                return False
-            if re.match(r'Text\s*\(|Label\s*[\(\{]', opener):
-                return True
-            if opener.startswith("HStack") or (re.match(r'[VZ]Stack', opener) and _is_row(lines, parent)):
-                if any(VISIBLE_TEXT_RE.search(l) for l in block if not l.strip().startswith("//")):
-                    return True
-            if not st.startswith("}"):
-                continue  # a shape or image written over several lines
-            return False
-        if FORM_CONTROL_RE.match(line) or NATIVE_CONTROL_RE.match(line):
-            return False
-        if re.match(r'(?:Text|Label)\s*\((?!\s*"")|Label\s*\{', st):
-            # Directly in a ZStack it is drawn over the field: a placeholder, gone once you type.
-            # Moved out of the way, it is a floating label and stays.
-            if parent is None or not lines[parent].strip().startswith("ZStack"):
-                return True
-            return re.search(r'\.(?:offset|position)\s*\(', "\n".join(lines[j:i])) is not None
-        j -= 1
-    return False
-
-
-def _labelled_after(lines, window_end, parent):
-    """Whether the next thing in the same row is text — a switch with its label to the right."""
-    if not _is_row(lines, parent):
-        return False
-    for j in range(window_end + 1, len(lines)):
+def _labelled_above(lines, i, max_back=8):
+    for j in range(i - 1, max(i - max_back, -1), -1):
         st = lines[j].strip()
-        if st == "" or st.startswith("//"):
-            continue
-        if re.match(r'(?:Text|Label)\s*\((?!\s*"")', st):
+        if re.match(r'(?:Text|Label)\s*\(', st) or st.startswith("LabeledContent"):
             return True
-        if st.startswith("VStack"):
-            block = lines[j:_view_block_end(lines, j) + 1]
-            return any(VISIBLE_TEXT_RE.search(l) for l in block) \
-                and not any(FORM_CONTROL_RE.match(l) for l in block)
-        return False
+        if st == "}" or NATIVE_CONTROL_RE.match(lines[j]):
+            return False
     return False
-
-
-def _captioned_below(lines, window_end):
-    """Whether the next thing after a slider is text that names it, and not the label of a
-    field that follows."""
-    def next_code(j):
-        while j < len(lines) and (lines[j].strip() == "" or lines[j].strip().startswith("//")):
-            j += 1
-        return j
-    j = next_code(window_end + 1)
-    if j >= len(lines) or not re.match(r'\s*(?:Text|Label)\s*\(', lines[j]):
-        return False
-    end = _view_block_end(lines, j)
-    if not _says_something("\n".join(lines[j:end + 1])):
-        return False
-    after = next_code(end + 1)
-    while after < len(lines) and lines[after].strip().startswith("."):
-        after = next_code(_view_block_end(lines, after) + 1)
-    return after >= len(lines) or not FORM_CONTROL_RE.match(lines[after])
-
-
-def _missing_visible_label(lines, i, kind, window, name=""):
-    """Why the form field at line i, called `name`, has no label people can see, or None when
-    it has one."""
-    if kind == "Toggle":
-        # A Toggle draws its own label unless that is hidden or empty.
-        if re.search(r'\.labelsHidden\s*\(\s*\)', modifiers_at_depth_zero(window)):
-            reason = "Toggle's label is hidden with .labelsHidden(), and it"
-        elif re.match(r'\s*Toggle\s*\(\s*""\s*,', lines[i]):
-            reason = "Toggle's label is empty, and it"
-        else:
-            return None
-        if _labelled_after(lines, window[-1][0], _enclosing_opener(lines, i)):
-            return None
-    elif kind == "Slider":
-        reason = "Slider does not show its own label on iOS, and it"
-        if _captioned_below(lines, window[-1][0]):
-            return None
-    else:
-        reason = kind
-    if _labelled_above(lines, i, name):
-        return None
-    return f"{reason} has no visible text label above or beside it"
 
 
 def check_swiftui_new_rules(files):
@@ -3950,7 +3743,6 @@ def check_swiftui_new_rules(files):
         if "import SwiftUI" not in text:
             continue
         lines = text.splitlines()
-        code_lines = _without_prose(text).splitlines()
         seen = set()
 
         def add(check, severity, anchor, element, detail):
@@ -3965,24 +3757,6 @@ def check_swiftui_new_rules(files):
             if line.strip().startswith("//"):
                 continue
 
-            m = FORM_FIELD_RE.match(line)
-            if m:
-                window = modifier_chain_window(lines, i, max_lines=60)
-                anchor = _first_src(window, lines)
-                if anchor is not None:
-                    whole = "\n".join(l for _, l in window)
-                    head = line
-                    if line.rstrip().endswith("(") and i + 1 < len(lines):
-                        head += lines[i + 1].strip()  # the title is on the next line
-                    own = QUOTED_LABEL_RE.search(head) or ACCESSIBILITY_LABEL_RE.search(whole) \
-                        or re.search(r'\b(?:Text|Label)\s*\(\s*"([^"]+)"', whole)
-                    name = own.group(1) if own else ""
-                    # An .accessibilityLabel names the field for VoiceOver only, so it does not
-                    # count as a visible label, and neither does a placeholder.
-                    problem = _missing_visible_label(code_lines, i, m.group(1), window, name)
-                    if problem:
-                        add("SWIFTUI_FIELD_NO_VISIBLE_LABEL", "FAIL", anchor, name, problem)
-
             m = NATIVE_CONTROL_RE.match(line)
             if m:
                 kind = m.group(1)
@@ -3993,25 +3767,6 @@ def check_swiftui_new_rules(files):
                     own_q = QUOTED_LABEL_RE.search(line)
                     own_l = ACCESSIBILITY_LABEL_RE.search("\n".join(l for _, l in window))
                     name = (own_q.group(1) if own_q else (own_l.group(1) if own_l else ""))
-                    removed = " ".join(REMOVE_TRAITS_RE.findall(chain))
-                    added = " ".join(ADD_TRAITS_RE.findall(chain))
-                    problem = None
-                    for t in NATIVE_OWN_TRAITS.get(kind, ()):
-                        if t in removed:
-                            problem = f"{kind} has its own {t} role trait removed"
-                    if problem is None and kind in INTERACTIVE_KINDS and \
-                            any(t in added for t in (".isStaticText", ".isHeader", ".isImage")):
-                        problem = f"{kind} is marked with a non-interactive role trait"
-                    if problem is None and kind in NON_ROLE_KINDS_BUTTON_ILLEGAL and \
-                            any(t in added for t in (".isButton", ".isLink")):
-                        problem = f"{kind} is marked with a button or link role it does not have"
-                    if problem:
-                        add("SWIFTUI_NATIVE_ROLE_MISMATCH", "FAIL", anchor, name,
-                            f"{problem}, so the trait no longer matches what the control is")
-                    else:
-                        add("SWIFTUI_NATIVE_ROLE_OK", "PASS", anchor, name,
-                            f"{kind} keeps the role trait SwiftUI gives it")
-
                     if kind in INTERACTIVE_KINDS and (
                             (kind == "Toggle" and "isOn" in line + (lines[i + 1] if i + 1 < len(lines) else ""))
                             or re.search(r'\.disabled\s*\(', chain)):
@@ -4026,6 +3781,16 @@ def check_swiftui_new_rules(files):
                             not re.search(r'\.allowsHitTesting\s*\(\s*false', chain):
                         add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, name,
                             "button action runs when the touch is released, so it can be cancelled")
+
+                if kind in ("TextField", "SecureField"):
+                    pm = PLACEHOLDER_FIELD_RE.match(line)
+                    window2 = modifier_chain_window(lines, i, max_lines=60)
+                    anchor2 = _first_src(window2, lines)
+                    if pm and pm.group(2) and anchor2 is not None:
+                        chain2 = "\n".join(l for _, l in window2)
+                        if not re.search(r'\.accessibilityLabel\s*\(', chain2) and not _labelled_above(lines, i):
+                            add("SWIFTUI_PLACEHOLDER_ONLY_FIELD", "FAIL", anchor2, pm.group(2),
+                                f"placeholder '{pm.group(2)}' is the only name for this field — no visible label")
                 continue
 
             if TOUCH_UP_RE.search(line):
@@ -4670,20 +4435,6 @@ def _src_in(window, lines=None):
     return None
 
 
-OWN_LABEL_RE = re.compile(r'\.accessibilityLabel\s*\(\s*(?:Text\s*\(\s*)?"([^"]*)"')
-
-
-def _own_chain(window):
-    """The lines of a modifier chain that are outside every closure body, string literals kept,
-    so a Map's own label is not confused with its Marker("Store") or an annotation's label."""
-    own, depth = [], 0
-    for _, l in window:
-        if depth == 0:
-            own.append(l)
-        depth += l.count("{") - l.count("}")
-    return "\n".join(own)
-
-
 def check_swiftui_batch4_rules(files):
     findings = []
     for path in files:
@@ -4715,10 +4466,9 @@ def check_swiftui_batch4_rules(files):
                 chain0 = modifiers_at_depth_zero(window)
                 if HIDDEN_TRUE_RE.search(chain0):
                     continue  # hidden from VoiceOver — the hidden-content rules' finding
-                own = _own_chain(window)
-                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(own):
-                    own_label = OWN_LABEL_RE.search(own)
-                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, own_label.group(1) if own_label else "Map",
+                raw = "\n".join(l for _, l in window)
+                if ".accessibilityLabel(" in chain0.replace(" ", "") and not EMPTY_LABEL_RE.search(raw):
+                    add("SWIFTUI_MAP_LABELLED", "PASS", anchor, source_label(raw) or "Map",
                         "map has an .accessibilityLabel describing what it shows")
                 else:
                     add("SWIFTUI_MAP_NO_LABEL", "FAIL", anchor, "Map",
