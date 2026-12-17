@@ -3734,14 +3734,140 @@ def _chain_before(lines, i, max_back=12):
     return "\n".join(out)
 
 
-def _labelled_above(lines, i, max_back=8):
-    for j in range(i - 1, max(i - max_back, -1), -1):
-        st = lines[j].strip()
-        if re.match(r'(?:Text|Label)\s*\(', st) or st.startswith("LabeledContent"):
-            return True
-        if st == "}" or NATIVE_CONTROL_RE.match(lines[j]):
+FORM_FIELD_RE = re.compile(r'^\s*(TextField|SecureField|TextEditor|Toggle|Slider)\s*[\(\{]')
+FORM_CONTROL_RE = re.compile(
+    r'^\s*(?:TextField|SecureField|TextEditor|Toggle|Slider|Stepper|Picker|DatePicker|ColorPicker)\s*[\(\{]')
+VISIBLE_TEXT_RE = re.compile(r'\b(?:Text|Label)\s*\((?!\s*"")')
+
+
+def _code(line):
+    """The line without its string literals and trailing comment, so braces in them don't count."""
+    return re.sub(r'//.*', '', STRING_LITERAL_RE.sub('""', line))
+
+
+def _net_depth(line):
+    code = _code(line)
+    return sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})")
+
+
+def _enclosing_opener(lines, i):
+    """Index of the line that opens the block line i sits directly in, or None."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        depth += _net_depth(lines[j])
+        if depth > 0:
+            return j
+    return None
+
+
+def _block_end(lines, start):
+    depth = 0
+    for j in range(start, len(lines)):
+        depth += _net_depth(lines[j])
+        if depth <= 0:
+            return j
+    return len(lines) - 1
+
+
+def _is_row(lines, opener):
+    return opener is not None and re.match(r'\s*HStack\b', lines[opener]) is not None
+
+
+def _labelled_above(lines, i, name="", max_back=8):
+    """Whether a text label is on screen before the field at line i: a sibling written above or
+    beside it, a row of text above it, LabeledContent, or the title of a Section holding
+    nothing else to fill in, when that title says what the field is called. Follows the view structure, so a label belonging to another
+    field, or a placeholder laid over this one in a ZStack, does not count."""
+    parent = _enclosing_opener(lines, i)
+    j, visited = i - 1, 0
+    while j >= 0 and visited < max_back:
+        line, st = lines[j], lines[j].strip()
+        if st == "" or st.startswith("//"):
+            j -= 1
+            continue
+        visited += 1
+        if j == parent:
+            if st.startswith("LabeledContent"):
+                return True
+            if st.startswith("Section"):
+                block = lines[j:_block_end(lines, j) + 1]
+                titled = re.search(r'Section\s*\(\s*(?:header\s*:\s*Text\s*\(\s*)?"([^"]+)"', st) \
+                    or re.search(r'header:\s*\{\s*(?:Text|Label)\s*\(\s*"([^"]+)"', "\n".join(block))
+                if not titled or sum(1 for l in block if FORM_CONTROL_RE.match(l)) != 1:
+                    return False
+                # "Invalid" over an email field is a heading, not its label.
+                title, name = titled.group(1).lower(), name.lower()
+                return name == "" or name in title or title in name
+            if re.match(r'(?:(?:private|public|static|fileprivate|internal)\s+)*(?:var|func|struct)\b|@ViewBuilder', st):
+                return False
+            parent = _enclosing_opener(lines, j)
+            j -= 1
+            continue
+        if _net_depth(line) < 0:
+            # The end of something written over several lines: step over it as one sibling.
+            depth, k = _net_depth(line), j
+            while depth < 0 and k > 0:
+                k -= 1
+                depth += _net_depth(lines[k])
+            block = lines[k:j + 1]
+            opener = lines[k].strip()
+            j = k - 1
+            if opener.startswith("."):
+                continue  # a modifier of the sibling above
+            if any(FORM_CONTROL_RE.match(l) or NATIVE_CONTROL_RE.match(l) for l in block):
+                return False
+            if re.match(r'(?:Text|Label)\s*\(', opener):
+                return True
+            if opener.startswith("HStack") or (re.match(r'[VZ]Stack', opener) and _is_row(lines, parent)):
+                if any(VISIBLE_TEXT_RE.search(l) for l in block if not l.strip().startswith("//")):
+                    return True
             return False
+        if FORM_CONTROL_RE.match(line) or NATIVE_CONTROL_RE.match(line):
+            return False
+        if re.match(r'(?:Text|Label)\s*\((?!\s*"")', st):
+            # Directly in a ZStack it is drawn over the field: a placeholder, gone once you type.
+            return parent is None or not lines[parent].strip().startswith("ZStack")
+        j -= 1
     return False
+
+
+def _labelled_after(lines, window_end, parent):
+    """Whether the next thing in the same row is text — a switch with its label to the right."""
+    if not _is_row(lines, parent):
+        return False
+    for j in range(window_end + 1, len(lines)):
+        st = lines[j].strip()
+        if st == "" or st.startswith("//"):
+            continue
+        if re.match(r'(?:Text|Label)\s*\((?!\s*"")', st):
+            return True
+        if st.startswith("VStack"):
+            block = lines[j:_block_end(lines, j) + 1]
+            return any(VISIBLE_TEXT_RE.search(l) for l in block) \
+                and not any(FORM_CONTROL_RE.match(l) for l in block)
+        return False
+    return False
+
+
+def _missing_visible_label(lines, i, kind, window, name=""):
+    """Why the form field at line i, called `name`, has no label people can see, or None when it has one."""
+    if kind == "Toggle":
+        # A Toggle draws its own label unless that is hidden or empty.
+        if re.search(r'\.labelsHidden\s*\(\s*\)', modifiers_at_depth_zero(window)):
+            reason = "Toggle's label is hidden with .labelsHidden(), and it"
+        elif re.match(r'\s*Toggle\s*\(\s*""\s*,', lines[i]):
+            reason = "Toggle's label is empty, and it"
+        else:
+            return None
+        if _labelled_after(lines, window[-1][0], _enclosing_opener(lines, i)):
+            return None
+    elif kind == "Slider":
+        reason = "Slider does not show its own label on iOS, and it"
+    else:
+        reason = kind
+    if _labelled_above(lines, i, name):
+        return None
+    return f"{reason} has no visible text label above or beside it"
 
 
 def check_swiftui_new_rules(files):
@@ -3764,6 +3890,21 @@ def check_swiftui_new_rules(files):
         for i, line in enumerate(lines):
             if line.strip().startswith("//"):
                 continue
+
+            m = FORM_FIELD_RE.match(line)
+            if m:
+                window = modifier_chain_window(lines, i, max_lines=60)
+                anchor = _first_src(window, lines)
+                if anchor is not None:
+                    whole = "\n".join(l for _, l in window)
+                    own = QUOTED_LABEL_RE.search(line) or ACCESSIBILITY_LABEL_RE.search(whole) \
+                        or re.search(r'\b(?:Text|Label)\s*\(\s*"([^"]+)"', whole)
+                    name = own.group(1) if own else ""
+                    # An .accessibilityLabel names the field for VoiceOver only, so it does not
+                    # count as a visible label, and neither does a placeholder.
+                    problem = _missing_visible_label(lines, i, m.group(1), window, name)
+                    if problem:
+                        add("SWIFTUI_FIELD_NO_VISIBLE_LABEL", "FAIL", anchor, name, problem)
 
             m = NATIVE_CONTROL_RE.match(line)
             if m:
@@ -3808,15 +3949,6 @@ def check_swiftui_new_rules(files):
                             not re.search(r'\.allowsHitTesting\s*\(\s*false', chain):
                         add("SWIFTUI_TOUCH_UP_ACTION", "PASS", anchor, name,
                             "button action runs when the touch is released, so it can be cancelled")
-
-                if kind in ("TextField", "SecureField"):
-                    window2 = modifier_chain_window(lines, i, max_lines=60)
-                    anchor2 = _first_src(window2, lines)
-                    # An .accessibilityLabel names the field for VoiceOver only, so it does not
-                    # count as a visible label, and neither does the placeholder.
-                    if anchor2 is not None and not _labelled_above(lines, i):
-                        add("SWIFTUI_FIELD_NO_VISIBLE_LABEL", "FAIL", anchor2, name,
-                            f"{kind} has no visible text label above or beside it")
                 continue
 
             if TOUCH_UP_RE.search(line):
