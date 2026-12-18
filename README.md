@@ -44,6 +44,84 @@ import A11yInspect_Accessibility_Framework   // app
 import A11yInspectTestCases                 // tests
 ```
 
+## API key and guidelines
+
+Both libraries need your A11yInspect API key. With the key, the library checks it with the
+A11yInspect server and downloads the rules for a guideline (WCAG 2.2 AA unless you pick
+another). That happens once at launch, in the background; it never slows app launch or a scan.
+
+### Overlay (UIKit app)
+
+Start the library at launch, then add the floating button as before:
+
+```swift
+import A11yInspect_Accessibility_Framework
+
+func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+           options connectionOptions: UIScene.ConnectionOptions) {
+    // ... set up the window ...
+    A11yInspect.start(apiKey: "YOUR_API_KEY")
+
+    let button = AccessibilityFloatingButton(
+        rootViewProvider: { window.rootViewController?.view },
+        rootViewControllerProvider: { window.rootViewController })
+    window.rootViewController?.view.addSubview(button)
+}
+```
+
+The button appears once the key is accepted. A wrong key shows **Authentication Failed**.
+
+### Overlay (SwiftUI app)
+
+```swift
+ContentView()
+    .accessibilityInspector(apiKey: "YOUR_API_KEY")
+```
+
+### Changing the guideline in the overlay
+
+Run a scan, then tap the guideline name at the top of the results (for example
+**WCAG 2.2 AA ▾**) and pick another: WCAG 2.2 / 2.1 / 2.0 (A or AA), Section 508,
+EN 301 549, IS 17802 or GIGW 3.0. Its rules download, the choice is remembered on the
+device, and the next scan uses it.
+
+### XCTest (A11yInspectTestCases)
+
+Pass the key to the scan:
+
+```swift
+import A11yInspectTestCases
+
+await A11yInspectScan.shared.run(apiKey: "YOUR_API_KEY", platform: .uiKit, screens: screens)
+```
+
+`run` waits until the rules are ready, then scans. If the key is wrong, or the server
+cannot be reached and no rules were saved earlier, the scan stops at once and reports why.
+
+To pick the guideline for a test run, add a launch argument with its name or number:
+
+```swift
+let app = XCUIApplication()
+app.launchArguments += ["--a11y-testcases-scan", "--a11y-guideline=WCAG 2.1 AA"]
+app.launch()
+```
+
+Without it, the scan uses the guideline last picked on that device, or WCAG 2.2 AA.
+A name the server does not have stops the scan with a list of the valid names.
+
+### Good to know
+
+- Rules are saved on the device and refreshed in the background every 10 minutes. Without
+  a network connection, the last saved rules are used.
+- Only rules the server provides for the guideline are reported. New rules added on the
+  server reach your app automatically, with no package update.
+- Existing calls to `FrameworkAuth.shared.authenticate(apiKey:)` keep working.
+- Both libraries have the same names (`A11yInspect`, `AccessibilityFloatingButton`,
+  `.accessibilityInspector(apiKey:)`). Add each library to its own target, as in
+  Installation. If one target links both, write the library name before the type, for example
+  `A11yInspect_Accessibility_Framework.A11yInspect.start(apiKey:)`; the SwiftUI modifier then cannot be used
+  in that target.
+
 ## Line numbers on every finding
 
 Turn on the package's build-tool plugin once, on your **app** target:
