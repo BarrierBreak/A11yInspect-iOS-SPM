@@ -6748,6 +6748,46 @@ def check_swiftui_batch5_rules(files):
 
 
 
+
+# MARK: - The control's own accessibility identifier
+
+IDENTIFIER_LITERAL_RE = re.compile(r'^\s*\.accessibilityIdentifier\s*\(\s*"([^"\\]+)"\s*\)')
+_file_lines_cache = {}
+
+
+def own_identifier(file, line):
+    """The `.accessibilityIdentifier("…")` literal on the control a finding is about, or None.
+
+    A finding is anchored on the control's `.srcLine()` line or its head; the identifier sits
+    in the same modifier chain, a few lines up or down. An app that sets its own identifier
+    (UI tests do) replaces the `src:` tag on the running element, so this is how the
+    frameworks still tell which element the finding describes. `src:` tags are skipped:
+    those already name the line.
+    """
+    if file not in _file_lines_cache:
+        try:
+            _file_lines_cache[file] = Path(file).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            _file_lines_cache[file] = []
+    lines = _file_lines_cache[file]
+    index = line - 1
+    if not 0 <= index < len(lines):
+        return None
+
+    def chain(step):
+        """Indexes of the modifier lines next to the anchor, walking by `step`."""
+        i = index + step
+        while 0 <= i < len(lines) and lines[i].lstrip().startswith("."):
+            yield i
+            i += step
+
+    for i in [index, *chain(-1), *chain(1)]:
+        match = IDENTIFIER_LITERAL_RE.match(lines[i])
+        if match and not match.group(1).startswith("src:"):
+            return match.group(1)
+    return None
+
+
 def main():
     args = sys.argv[1:]
     emit_json = "--json" in args
@@ -6831,6 +6871,7 @@ def main():
 
         serializable = [
             {
+                **({"identifier": ident} if (ident := own_identifier(f["file"], f["line"])) else {}),
                 "check": f["check"],
                 "severity": f["severity"],
                 "file": relative_file(f["file"]),
