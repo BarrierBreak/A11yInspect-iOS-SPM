@@ -4836,6 +4836,99 @@ def check_uikit_button_disabled_state(files):
     return findings
 
 
+# MARK: - SwiftUI button names read from source (XCTest and overlay frameworks)
+#
+# Two things about a SwiftUI button's name the accessibility tree cannot show, because SwiftUI
+# collapses a button into one node that carries only the final label:
+#
+#   SWIFTUI_BUTTON_LABEL_MISMATCH  FAIL  BB40088  Button("Next") with .accessibilityLabel that
+#                                                 does not contain "Next" (WCAG 2.5.3)
+#   SWIFTUI_CONTROL_SHOWS_IMAGE    INFO  —        the control draws an image (an Image, a Label
+#                                                 icon, an `.icon(` helper). Not a row: the XCTest
+#                                                 name rule files a nameless button that draws one
+#                                                 as BB40004 instead of BB40003.
+
+BUTTON_TITLE_HEAD_RE = re.compile(r'\bButton\s*\(\s*"((?:\\.|[^"\\])*)"')
+BUTTON_HEAD_RE = re.compile(r'\bButton\s*(?:\(|\{)')
+IMAGE_CONTENT_RE = re.compile(
+    r'\bImage\s*\(|\bAsyncImage\b|\bsystemImage\s*:|\bicon\s*:\s*\{|\.icon\s*\(|\bLabel\s*\{')
+IMAGE_HEAD_RE = re.compile(r'^\s*(?:Image\s*\(|AsyncImage\b|[A-Z]\w*\.icon\s*\()')
+
+
+def _button_label_part(window):
+    """The text of a Button's own head and label closure — up to the first modifier at depth 0,
+    so an image inside a later `.confirmationDialog { }` or `.overlay { }` does not count."""
+    out, depth = [], 0
+    for _, l in window:
+        if depth <= 0 and out and l.strip().startswith("."):
+            break
+        out.append(l)
+        depth += (l.count("{") - l.count("}")) + (l.count("(") - l.count(")"))
+    return "\n".join(out)
+
+
+def check_swiftui_button_name_source(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        seen = set()
+
+        def add(check, severity, anchor, element, detail):
+            if (check, anchor) in seen:
+                return
+            seen.add((check, anchor))
+            findings.append({"check": check, "severity": severity, "file": path,
+                             "line": anchor + 1, "element": element, "detail": detail})
+
+        for i, line in enumerate(lines):
+            if line.strip().startswith("//"):
+                continue
+            is_button = BUTTON_HEAD_RE.search(line) is not None
+            if not is_button and not IMAGE_HEAD_RE.match(line):
+                continue
+            window = modifier_chain_window(lines, i, max_lines=60)
+            anchor = _own_src(window, lines)
+            if anchor is None:
+                continue
+            whole = "\n".join(l for _, l in window)
+            own_label = ACCESSIBILITY_LABEL_RE.search(modifiers_at_depth_zero_keep_strings(window))
+
+            if is_button:
+                title = BUTTON_TITLE_HEAD_RE.search(line)
+                visible = title.group(1).strip() if title else ""
+                label = own_label.group(1).strip() if own_label else ""
+                if visible and label and visible.lower() not in label.lower():
+                    add("SWIFTUI_BUTTON_LABEL_MISMATCH", "FAIL", anchor, label,
+                        f"Button shows '{visible}' but its accessible name is '{label}' — "
+                        f"the name does not contain the visible text")
+                if IMAGE_CONTENT_RE.search(_button_label_part(window)):
+                    add("SWIFTUI_CONTROL_SHOWS_IMAGE", "INFO", anchor, label, "button draws an image")
+            elif IMAGE_CONTENT_RE.search(whole) or IMAGE_HEAD_RE.match(line):
+                add("SWIFTUI_CONTROL_SHOWS_IMAGE", "INFO", anchor, "", "control draws an image")
+    return findings
+
+
+def modifiers_at_depth_zero_keep_strings(window_lines):
+    """Like `modifiers_at_depth_zero`, but string literals are kept, so a modifier's own
+    argument ("Continue to payment") can still be read."""
+    out, depth = [], 0
+    for ch in "\n".join(l for _, l in window_lines):
+        if ch == "{":
+            if depth == 0:
+                out.append(ch)
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def check_swiftui_new_rules(files):
     findings = []
     for path in files:
@@ -6710,6 +6803,7 @@ def main():
         + check_swiftui_batch4_rules(files)
         + check_swiftui_batch5_rules(files)
         + check_swiftui_focus_redirect(files)
+        + check_swiftui_button_name_source(files)
         + state_defects
         + state_verifies
     )
