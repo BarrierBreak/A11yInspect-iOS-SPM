@@ -4876,6 +4876,37 @@ def _spoken_words(text):
     return " ".join("".join(out).split())
 
 
+_CJK_RE = re.compile(r'[\u3040-\u30ff\u3400-\u9fff]')
+
+
+def _one_letter_apart(a, b):
+    if abs(len(a) - len(b)) > 1:
+        return False
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return a[i + 1:] == b[i + 1:] or a[i:] == b[i + 1:] or a[i + 1:] == b[i:]
+
+
+def _words_match(a, b):
+    """Equal, or one is the other plus an ending (share / sharing), or one letter apart (color /
+    colour). Chinese and Japanese have no spaces, so two characters in a row are a word there."""
+    if a == b:
+        return True
+    if _CJK_RE.search(a) and _CJK_RE.search(b):
+        size = min(2, len(a), len(b))
+        return any(a[i:i + size] in b for i in range(len(a) - size + 1))
+    short = min(len(a), len(b))
+    common = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), short)
+    return ((common == short and short >= 3) or (common >= 4 and common >= 0.8 * short)
+            or (short >= 4 and _one_letter_apart(a, b)))
+
+
+def _shares_a_word(visible, name):
+    """True when the name has at least one word of the visible text, or there are none to have.
+    Same comparison as LabelInNameWorkflow.isMismatch, for SwiftUI."""
+    words, name_words = _spoken_words(visible).split(), _spoken_words(name).split()
+    return not words or any(_words_match(w, n) for w in words for n in name_words)
+
+
 def _button_label_part(window):
     """The text of a Button's own head and label closure — up to the first modifier at depth 0,
     so an image inside a later `.confirmationDialog { }` or `.overlay { }` does not count."""
@@ -4921,10 +4952,10 @@ def check_swiftui_button_name_source(files):
                 title = BUTTON_TITLE_HEAD_RE.search(line)
                 visible = title.group(1).strip() if title else ""
                 label = own_label.group(1).strip() if own_label else ""
-                if visible and label and _spoken_words(visible) not in _spoken_words(label):
+                if visible and label and not _shares_a_word(visible, label):
                     add("SWIFTUI_BUTTON_LABEL_MISMATCH", "FAIL", anchor, label,
                         f"Button shows '{visible}' but its accessible name is '{label}' — "
-                        f"the name does not contain the visible text")
+                        f"they have no word in common")
                 if IMAGE_CONTENT_RE.search(_button_label_part(window)):
                     add("SWIFTUI_CONTROL_SHOWS_IMAGE", "INFO", anchor, label, "button draws an image")
             elif IMAGE_CONTENT_RE.search(whole) or IMAGE_HEAD_RE.match(line):
