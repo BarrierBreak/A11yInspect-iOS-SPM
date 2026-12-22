@@ -107,6 +107,7 @@ Usage:
 import functools
 import json
 import re
+import unicodedata
 import sys
 from pathlib import Path
 
@@ -4855,6 +4856,26 @@ IMAGE_CONTENT_RE = re.compile(
 IMAGE_HEAD_RE = re.compile(r'^\s*(?:Image\s*\(|AsyncImage\b|[A-Z]\w*\.icon\s*\()')
 
 
+def _spoken_words(text):
+    """`text` as its words only, for comparing a name with what the button shows: "🛒 Cart" named
+    "Cart" and "Sign-In" named "Sign in" match. Text of symbols alone has no words, so it asks
+    nothing of the name."""
+    text = re.sub(r'\\u\{([0-9A-Fa-f]{1,6})\}',
+                  lambda m: chr(int(m.group(1), 16)) if int(m.group(1), 16) <= 0x10FFFF else " ", text)
+    out = []
+    for ch in unicodedata.normalize("NFKC", text).casefold():
+        kind = unicodedata.category(ch)[0]
+        if kind in "LN":
+            out.append(ch)
+        elif kind == "M":
+            # A vowel sign belongs to its letter; an emoji's style mark is no word.
+            if out and out[-1] != " " and ch not in "\ufe0e\ufe0f\u20e3":
+                out.append(ch)
+        elif ch not in "\u200c\u200d":
+            out.append(" ")
+    return " ".join("".join(out).split())
+
+
 def _button_label_part(window):
     """The text of a Button's own head and label closure — up to the first modifier at depth 0,
     so an image inside a later `.confirmationDialog { }` or `.overlay { }` does not count."""
@@ -4900,7 +4921,7 @@ def check_swiftui_button_name_source(files):
                 title = BUTTON_TITLE_HEAD_RE.search(line)
                 visible = title.group(1).strip() if title else ""
                 label = own_label.group(1).strip() if own_label else ""
-                if visible and label and visible.lower() not in label.lower():
+                if visible and label and _spoken_words(visible) not in _spoken_words(label):
                     add("SWIFTUI_BUTTON_LABEL_MISMATCH", "FAIL", anchor, label,
                         f"Button shows '{visible}' but its accessible name is '{label}' — "
                         f"the name does not contain the visible text")

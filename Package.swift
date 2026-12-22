@@ -23,13 +23,13 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "A11yInspect_Accessibility_Framework",
-            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.6.8/A11yInspect_Accessibility_Framework.xcframework.zip",
-            checksum: "94f9c101ee970c68540f038c8b330ec84bd1f16e16c953cd891bb0d7de50a9c1"
+            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.6.9/A11yInspect_Accessibility_Framework.xcframework.zip",
+            checksum: "3a031e780f4a4ba78735463bbcefab1911f6dd1c15508497e877ef631227a492"
         ),
         .binaryTarget(
             name: "A11yInspectTestCases",
-            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.6.8/A11yInspectTestCases.xcframework.zip",
-            checksum: "045b030db23a48ed4f27a3df590ee1674611e43b57fb2fe07e62bee07de45db6"
+            url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM/releases/download/1.6.9/A11yInspectTestCases.xcframework.zip",
+            checksum: "43c5b69019eae0123b32a6cc6d36ac697d96a500be9628e7fd6f788566619506"
         ),
         // Runs on the build machine, never in the app: writes a11y_source_index.json
         // (line numbers), source_lint_findings.json (role/state rules) and
