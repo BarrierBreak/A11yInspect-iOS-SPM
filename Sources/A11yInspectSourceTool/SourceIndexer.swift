@@ -105,6 +105,8 @@ enum SourceIndexer {
         var line: Int
         var elements: [Element]
         var names: [Name] = []
+        /// The type's tab controls, for the framework to match a segment or tab with where it is written.
+        var tabControls: [TabControlReader.Group] = []
     }
 
     // MARK: - Line helpers
@@ -215,7 +217,7 @@ enum SourceIndexer {
     // MARK: - Indexing
 
     /// Every type declared in one file, with the elements declared inside each.
-    static func indexFile(at url: URL) -> [TypeEntry] {
+    static func indexFile(at url: URL, representables: Set<String> = []) -> [TypeEntry] {
         guard let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else {
             return []
@@ -235,6 +237,7 @@ enum SourceIndexer {
         // First declaration line of each type in this file, and the literals written in it.
         var declLines: [String: Int] = [:]
         var namesByType: [String: [Name]] = [:]
+        var typeOfLine: [Int: String] = [:]
 
         for (offset, raw) in lines.enumerated() {
             let number = offset + 1
@@ -253,6 +256,7 @@ enum SourceIndexer {
             }
 
             if let current = typeStack.last?.name {
+                typeOfLine[number] = current
                 namesByType[current, default: []].append(contentsOf: literalNames(line, number))
                 let propertyName = firstMatch(propertyDeclRE, in: nsLine, anchored: true)
                     .map { group($0, 1, in: nsLine) }
@@ -292,6 +296,10 @@ enum SourceIndexer {
             }
         }
 
+        for group in TabControlReader(lines: lines, representables: representables).groups() {
+            if let type = typeOfLine[group.line] { results[type]?.tabControls.append(group) }
+        }
+
         var entries: [TypeEntry] = []
         for name in order {
             var entry = results[name]!
@@ -317,8 +325,11 @@ enum SourceIndexer {
     static func index(files: [URL]) -> String {
         var order: [String] = []
         var merged: [String: TypeEntry] = [:]
+        let representables = Set(files.flatMap { file in
+            (try? String(contentsOf: file, encoding: .utf8)).map(TabControlReader.representableTypes) ?? []
+        })
         for file in files {
-            for entry in indexFile(at: file) {
+            for entry in indexFile(at: file, representables: representables) {
                 if merged[entry.type] == nil {
                     merged[entry.type] = entry
                     order.append(entry.type)
@@ -327,6 +338,7 @@ enum SourceIndexer {
                     // Names print with the entry's file, so only the same file's can join.
                     if merged[entry.type]!.file == entry.file {
                         merged[entry.type]!.names.append(contentsOf: entry.names)
+                        merged[entry.type]!.tabControls.append(contentsOf: entry.tabControls)
                     }
                 }
             }
@@ -436,6 +448,9 @@ enum SourceIndexer {
                         "        {\n          \"line\": \(n.line),\n          \"text\": \(jsonString(n.text))\n        }"
                     }.joined(separator: ",\n") + "\n      ]"
                 }
+                if !entry.tabControls.isEmpty {
+                    s += ",\n      \"tabControls\": [\n" + entry.tabControls.map(render).joined(separator: ",\n") + "\n      ]"
+                }
                 s += "\n    }"
                 return s
             }.joined(separator: ",\n")
@@ -443,6 +458,22 @@ enum SourceIndexer {
         }
         out += "\n}\n"
         return out
+    }
+
+    private static func render(_ control: TabControlReader.Group) -> String {
+        func list(_ values: [String]) -> String {
+            values.isEmpty ? "[]" : "[\n" + values.joined(separator: ",\n") + "\n          ]"
+        }
+        let items = control.items.map { item in
+            "            {\n              \"line\": \(item.line),\n              \"image\": \(item.image),\n"
+                + "              \"symbol\": \(jsonString(item.symbol)),\n"
+                + "              \"isText\": \(item.isText),\n              \"title\": \(jsonString(item.title)),\n"
+                + "              \"unnamedSymbol\": \(item.unnamedSymbol),\n              \"emptyLabel\": \(item.emptyLabel)\n            }"
+        }
+        return "        {\n          \"line\": \(control.line),\n          \"kind\": \(jsonString(control.kind)),\n"
+            + "          \"repeats\": \(control.repeats),\n"
+            + "          \"ids\": \(list(control.ids.map { "            " + jsonString($0) })),\n"
+            + "          \"items\": \(list(items))\n        }"
     }
 
     static func jsonString(_ value: String) -> String {

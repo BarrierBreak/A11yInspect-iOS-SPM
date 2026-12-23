@@ -35,6 +35,7 @@ Typically wired as a Run Script build phase, before Sources:
 (and the target needs ENABLE_USER_SCRIPT_SANDBOXING = NO to write into $SRCROOT).
 """
 
+import bisect
 import json
 import os
 import re
@@ -207,7 +208,407 @@ def brace_delta(line):
     return depth
 
 
-def index_file(path):
+# MARK: tab controls
+
+# A modifier that cannot give an SF Symbol a name. Anything else, such as an app's own
+# modifier, might, so an item using it is not called unnamed.
+NAMELESS_MODIFIERS = (
+    r"(?:\s*\.\s*(?:tag|resizable|scaledToFit|scaledToFill|font|bold|fontWeight|imageScale|"
+    r"foregroundStyle|foregroundColor|tint|renderingMode|symbolRenderingMode|symbolVariant|"
+    r"frame|padding|opacity|accessibilityHint|accessibilityValue|accessibilityIdentifier|"
+    r"accessibilityHidden|badge)\s*(?:\((?:[^(){}]|\([^()]*\))*\))?)*"
+)
+SYMBOL_IMAGE = r"Image\s*\(\s*systemName\s*:[^(){}]*\)"
+UNNAMED_SYMBOL_RE = re.compile(
+    r"\s*(?:" + SYMBOL_IMAGE
+    + r'|(?:Label|Tab)\s*\(\s*"\s*"\s*,\s*systemImage\s*:[^(){}]*\)'
+    + r'|Label\s*\{\s*Text\s*\(\s*"\s*"\s*\)\s*\}\s*icon\s*:\s*\{\s*' + SYMBOL_IMAGE + r"\s*\}"
+    + r")" + NAMELESS_MODIFIERS + r"\s*"
+)
+DRAWS_IMAGE_RE = re.compile(r"\bImage\s*\(|\b(?:systemImage|image|icon)\s*:")
+CLOSURE_HEADER_RE = re.compile(r"\s*(?:\[[^\]]*\]\s*)?(?:\([^()]*\)|[A-Za-z_][A-Za-z0-9_, ]*)\s+in\b")
+MEMBER_RE = re.compile(
+    r"\s*(?:@[A-Za-z]+(?:\([^()]*\))?\s*|(?:public|internal|private|fileprivate|final|open|static|lazy|"
+    r"override|mutating|nonisolated)\s+)*(?:var|let|func|init|struct|class|enum|extension|actor)\b"
+)
+VIEW_CALL_RE = re.compile(r"\s*(?:AnyView|Text|Image|Label|Button)\s*\(")
+TAB_CALL_RE = re.compile(r"\s*Tab\s*[({]")
+FOR_EACH_RE = re.compile(r"\s*ForEach\b")
+CONDITION_RE = re.compile(r"\s*(?:if|else|switch|guard)\b")
+SYMBOL_NAME_RE = re.compile(r'\bsystem(?:Name|Image)\s*:\s*"')
+TEXT_RE = re.compile(r"\s*Text\s*\(\s*")
+MODIFIER_NAME_RE = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)")
+# What a `Tab(...)` can be followed by without being given a name.
+NAMELESS_TAB_MODIFIERS = {
+    "tag", "badge", "hidden", "disabled", "customizationID", "customizationBehavior", "defaultVisibility", "tabPlacement",
+    "accessibilityIdentifier", "accessibilityHint", "accessibilityValue",
+}
+CAPITALIZED_CALL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\s*\(")
+REPRESENTABLE_RE = re.compile(
+    r"\b(?:struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)[^{}:]*:[^{}]*\bUIView(?:Controller)?Representable\b")
+WRAPPER_RE = re.compile(r"\s*(?:ForEach|if|else|switch|Group|Section)\b")
+EMPTY_LABEL_RE = re.compile(r'\s*(?:"\s*"|Text\s*\(\s*"\s*"\s*\))\s*')
+LABEL_MODIFIER_RE = re.compile(r"\.\s*accessibilityLabel\s*\(")
+TAG_RE = re.compile(r"\.\s*tag\s*\(")
+TAB_ITEM_RE = re.compile(r"\.\s*tabItem\s*\{")
+
+
+class TabControlReader:
+    """
+    The tab controls written in one file: each segmented Picker, TabView or custom strip, with
+    its items in order and the literals that may be its identifier. A control is recognized by
+    its items (`.tag(...)`, `.tabItem {...}`, `Tab(...)`, or an array of views), because an app
+    often builds it with a helper of its own, `segmented(...) { ... }`.
+    """
+
+    def __init__(self, lines, representables=frozenset()):
+        # The app's types that wrap a UIKit view, whose items are not written where they are used.
+        self.representables = representables
+        # The file with comments blanked and every character of a string but its quotes and
+        # spaces replaced by "x", so brackets match and a blank title still looks blank.
+        self.text = []
+        self.line_of = []
+        self.literals = []  # (position of the closing quote, text)
+        self.literal_at = {}  # position of the opening quote: text
+        self.parts_of = {}
+        self.closing = {}
+        self.opening = {}
+        self.parent = {}
+        self._mask(lines)
+        self._match()
+
+    def _mask(self, lines):
+        in_block_comment = False
+        in_multiline = False
+        for number, raw in enumerate(lines, start=1):
+            start = len(self.text)
+            in_string = False
+            escaped = False
+            literal = []
+            has_triple = '"""' in raw
+            i = 0
+            while i < len(raw):
+                ch = raw[i]
+                two = raw[i:i + 2]
+                out = ch
+                if in_multiline or has_triple:
+                    out = " "
+                elif in_block_comment:
+                    out = " "
+                    if two == "*/":
+                        in_block_comment = False
+                        self.text.append(" ")
+                        i += 1
+                elif in_string:
+                    if escaped:
+                        escaped = False
+                        literal.append(ch)
+                        out = "x"
+                    elif ch == '"':
+                        in_string = False
+                        value = "".join(literal)
+                        if value and "\\" not in value:
+                            self.literals.append((len(self.text), value))
+                            self.literal_at[opening] = value
+                    else:
+                        escaped = ch == "\\"
+                        literal.append(ch)
+                        out = " " if ch == " " else "x"
+                elif ch == '"':
+                    in_string = True
+                    opening = len(self.text)
+                    literal = []
+                elif two == "//":
+                    break
+                elif two == "/*":
+                    in_block_comment = True
+                    out = " "
+                self.text.append(out)
+                i += 1
+            if has_triple and raw.count('"""') % 2 == 1:
+                in_multiline = not in_multiline
+            self.text.append("\n")
+            self.line_of.extend([number] * (len(self.text) - start))
+
+    def _match(self):
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        stack = []
+        for i, ch in enumerate(self.text):
+            if ch in pairs:
+                self.parent[i] = stack[-1] if stack else -1
+                stack.append(i)
+            elif ch in ")]}":
+                if stack and pairs[self.text[stack[-1]]] == ch:
+                    self.opening[i] = stack[-1]
+                    self.closing[stack.pop()] = i
+
+    def _slice(self, start, end):
+        return "".join(self.text[start:end])
+
+    def _outer(self, start, end):
+        """The text with everything inside brackets blanked; the brackets stay."""
+        out = []
+        i = start
+        while i < end:
+            out.append(self.text[i])
+            close = self.closing.get(i)
+            if close is not None and close < end:
+                out.extend(" " * (close - i - 1))
+                i = close
+                out.append(self.text[i])
+            i += 1
+        return "".join(out)
+
+    def _trimmed(self, start, end):
+        while start < end and self.text[start] in " \t\r\n":
+            start += 1
+        while end > start and self.text[end - 1] in " \t\r\n":
+            end -= 1
+        return (start, end)
+
+    def _parts(self, open_, separators):
+        """The statements of a block, or the elements of an array, as trimmed spans."""
+        if open_ not in self.parts_of:
+            self.parts_of[open_] = self._split(open_, separators)
+        return self.parts_of[open_]
+
+    def _split(self, open_, separators):
+        end = self.closing[open_]
+        start = open_ + 1
+        if self.text[open_] == "{":
+            header = CLOSURE_HEADER_RE.match(self._slice(start, end).split("\n")[0])
+            if header:
+                start += header.end()
+        spans = []
+        i = start
+        while i < end:
+            ch = self.text[i]
+            if ch in separators and not (ch == "\n" and self._continues(start, i, end)):
+                spans.append(self._trimmed(start, i))
+                start = i + 1
+            i = self.closing.get(i, i) + 1
+        spans.append(self._trimmed(start, end))
+        return [span for span in spans if span[0] < span[1]]
+
+    def _continues(self, start, newline, end):
+        """Whether a statement goes on after this line: a modifier follows, or it is unfinished."""
+        after = newline + 1
+        while after < end and self.text[after] in " \t\r\n":
+            after += 1
+        if after < end and self.text[after] == ".":
+            return True
+        before = newline - 1
+        while before >= start and self.text[before] in " \t\r":
+            before -= 1
+        return before >= start and self.text[before] in "=,?:&|+"
+
+    def _enclosing_statement(self, open_):
+        """The block around a bracket, and the statement of that block holding it."""
+        block = self.parent[open_]
+        while block != -1 and self.text[block] != "{":
+            block = self.parent[block]
+        if block == -1 or block not in self.closing:
+            return (-1, None)
+        for span in self._parts(block, "\n;"):
+            if span[0] <= open_ < span[1]:
+                return (block, span)
+        return (block, None)
+
+    def _item(self, start, end):
+        """One tagged item of a block, or None: (kind, item)."""
+        outer = self._outer(start, end)
+        view = (start, end)  # the one view the item shows, when it is one
+        tab_item = TAB_ITEM_RE.search(outer)
+        line = self.line_of[start]
+        label_start = start
+        if tab_item:
+            kind = "tab"
+            brace = start + tab_item.end() - 1
+            line = self.line_of[brace]
+            label_start = brace + 1
+            label = self._slice(brace + 1, self.closing.get(brace, end))
+            view = self._only_part(brace)
+        elif TAB_CALL_RE.match(outer):
+            kind = "tab"
+            label = self._slice(start, end)
+            view = None
+            label_block = re.search(r"\blabel\s*:\s*\{", outer)
+            if label_block:
+                brace = start + label_block.end() - 1
+                label_start = brace + 1
+                label = self._slice(brace + 1, self.closing.get(brace, end))
+                view = self._only_part(brace)
+            elif outer.lstrip()[3:].lstrip().startswith("("):
+                paren = start + outer.index("(")
+                label = self._slice(start, self.closing.get(paren, end) + 1)
+        elif TAG_RE.search(outer):
+            kind = "picker"
+            label = self._slice(start, end)
+        else:
+            return None
+        named_outside = False
+        if tab_item:
+            named_outside = re.search(r"\.\s*accessibilityLabel\b", outer) is not None
+        elif kind == "tab":
+            named_outside = not NAMELESS_TAB_MODIFIERS.issuperset(MODIFIER_NAME_RE.findall(outer))
+        symbols = list(SYMBOL_NAME_RE.finditer(label))
+        text = TEXT_RE.match(label)
+        return (kind, {
+            "line": line,
+            "image": DRAWS_IMAGE_RE.search(label) is not None,
+            "symbol": self.literal_at.get(label_start + symbols[0].end() - 1, "") if len(symbols) == 1 else "",
+            "isText": text is not None,
+            "title": self.literal_at.get(label_start + text.end(), "") if text else "",
+            "unnamedSymbol": not named_outside and UNNAMED_SYMBOL_RE.fullmatch(label) is not None,
+            "emptyLabel": not named_outside and view is not None and self._has_empty_label(*view),
+        })
+
+    def _only_part(self, open_):
+        parts = self._parts(open_, "\n;") if open_ in self.closing else []
+        return parts[0] if len(parts) == 1 else None
+
+    def _has_empty_label(self, start, end):
+        """Whether a view's one `.accessibilityLabel` is an empty text, which wipes its name out."""
+        labels = list(LABEL_MODIFIER_RE.finditer(self._outer(start, end)))
+        if len(labels) != 1:
+            return False
+        paren = start + labels[0].end() - 1
+        return EMPTY_LABEL_RE.fullmatch(self._slice(paren + 1, self.closing.get(paren, end))) is not None
+
+    def _called(self, open_):
+        """The name of what a trailing closure is given to: "Picker" for `Picker(...) {`."""
+        i = open_ - 1
+        while i >= 0 and self.text[i] in " \t\r\n":
+            i -= 1
+        if i >= 0 and self.text[i] == ")":
+            i = self.opening.get(i, 0) - 1
+        end = i + 1
+        while i >= 0 and (self.text[i] == "_" or self.text[i].isascii() and self.text[i].isalnum()):
+            i -= 1
+        return self._slice(i + 1, end)
+
+    def _opening_text(self, span):
+        """The start of a statement, enough to tell what it is."""
+        return self._slice(span[0], min(span[1], span[0] + 200))
+
+    def _shows_pages_or_rows(self, open_):
+        while True:
+            if self._called(open_) in ("TabView", "List", "Table"):
+                return True
+            block, statement = self._enclosing_statement(open_)
+            if statement is None or not WRAPPER_RE.match(self._opening_text(statement)):
+                return False
+            open_ = block
+
+    def _is_whole_list(self, open_):
+        """
+        Whether a block's items are all the control's: a ForEach or a Group around them has to
+        be alone in the block it is in, and a condition shows some of them only.
+        """
+        inner = open_
+        while True:
+            block, statement = self._enclosing_statement(inner)
+            if statement is None:
+                return True
+            opening = self._opening_text(statement)
+            if not WRAPPER_RE.match(opening):
+                return True
+            if CONDITION_RE.match(opening) or len(self._parts(block, "\n;")) != 1:
+                return False
+            inner = block
+
+    def groups(self):
+        found = {}
+        for open_ in sorted(self.closing):
+            if self.text[open_] == "{":
+                parts = self._parts(open_, "\n;")
+                items = [item for item in (self._item(*part) for part in parts) if item]
+                if not items or len({kind for kind, _ in items}) != 1:
+                    continue
+                kind = items[0][0]
+                # The pages of a TabView and the rows of a List have tags too.
+                if kind == "picker" and self._shows_pages_or_rows(open_):
+                    continue
+                complete = len(items) == len(parts) and self._is_whole_list(open_)
+                found[open_] = (kind, [item for _, item in items] if complete else [])
+            elif self.text[open_] == "[" and self._is_outer_array(open_):
+                parts = self._parts(open_, ",")
+                if len(parts) > 1 and all(VIEW_CALL_RE.match(self._opening_text(part)) for part in parts):
+                    found[open_] = ("list", [{
+                        "line": self.line_of[part[0]],
+                        "image": DRAWS_IMAGE_RE.search(self._slice(*part)) is not None,
+                        "symbol": "",
+                        "isText": False,
+                        "title": "",
+                        "unnamedSymbol": False,
+                        "emptyLabel": False,
+                    } for part in parts])
+        # A Picker whose items have no tag, which a ForEach's don't need: only that it is there.
+        known = sorted(found)
+        for open_, close in self.closing.items():
+            if self.text[open_] == "{" and open_ not in found and self._called(open_) == "Picker":
+                following = bisect.bisect_left(known, open_)
+                if following == len(known) or known[following] > close:
+                    found[open_] = ("picker", [])
+        for match in CAPITALIZED_CALL_RE.finditer("".join(self.text)) if self.representables else ():
+            if match.group(1) in self.representables and match.end() - 1 in self.closing:
+                found[match.end() - 1] = ("uikit", [])
+
+        groups = []
+        for open_ in sorted(found):
+            kind, items = found[open_]
+            block, statement = self._enclosing_statement(open_)
+            if statement is None:
+                continue
+            opening = self._opening_text(statement)
+            # Part of the control around it, whose own entry says it is not a plain list.
+            if block in found and WRAPPER_RE.match(opening):
+                continue
+            ids = self._identifiers(open_, found)
+            if kind in ("list", "uikit") and not ids:
+                continue
+            groups.append({
+                "line": self.line_of[open_], "kind": kind,
+                "repeats": kind in ("picker", "tab") and FOR_EACH_RE.match(opening) is not None,
+                "ids": ids, "items": items,
+            })
+        return groups
+
+    def _is_outer_array(self, open_):
+        around = self.parent[open_]
+        while around != -1 and self.text[around] == "(":
+            around = self.parent[around]
+        return around != -1 and self.text[around] == "{"
+
+    def _identifiers(self, open_, found):
+        """The literals written around a control, outside any block or array, up to its member."""
+        ids = []
+        inner = open_
+        while True:
+            block, statement = self._enclosing_statement(inner)
+            if statement is None:
+                return ids
+            i = statement[0]
+            hidden = []
+            while i < statement[1]:
+                if i == inner and self.text[i] != "(" or self.text[i] in "{[":
+                    close = self.closing.get(i, i)
+                    hidden.append((i, close))
+                    i = close
+                i += 1
+            first = bisect.bisect_left(self.literals, (statement[0], ""))
+            for position, value in self.literals[first:]:
+                if position >= statement[1]:
+                    break
+                if value not in ids \
+                        and not any(a < position < b for a, b in hidden):
+                    ids.append(value)
+            if MEMBER_RE.match(self._opening_text(statement)) or block in found:
+                return ids
+            inner = block
+
+
+def index_file(path, representables=frozenset()):
     """Every type declared in one file, with the elements declared inside each."""
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -224,6 +625,7 @@ def index_file(path):
     # First declaration line of each type in this file, and the literals written in it.
     decl_lines = {}
     names_by_type = {}
+    type_of_line = {}
 
     for number, raw in enumerate(lines, start=1):
         line = strip_comments(raw)
@@ -241,6 +643,7 @@ def index_file(path):
 
         if type_stack:
             current = type_stack[-1][0]
+            type_of_line[number] = current
             names_by_type.setdefault(current, []).extend(literal_names(line, number))
             property_decl = PROPERTY_DECL_RE.match(line)
             property_name = property_decl.group(1) if property_decl else None
@@ -304,6 +707,13 @@ def index_file(path):
         # (`.accessibilityLabel("Rating")`).
         entry["names"] = names_by_type.get(entry["type"], [])
 
+    # The tab controls, for the framework to match a segment or tab with where it is written.
+    # The key is left out when a type has none.
+    for group in TabControlReader(lines, representables).groups():
+        entry = results.get(type_of_line.get(group["line"]))
+        if entry is not None:
+            entry.setdefault("tabControls", []).append(group)
+
     return list(results.values())
 
 
@@ -323,6 +733,20 @@ def literal_names(line, number):
             continue
         seen.add(text)
         names.append({"line": number, "text": text})
+    return names
+
+
+def representable_types(files):
+    """The app's types that wrap a UIKit view for SwiftUI, in any file."""
+    names = set()
+    for path in files:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "Representable" in text:
+            names.update(REPRESENTABLE_RE.findall(text))
     return names
 
 
@@ -350,8 +774,10 @@ def main():
         return 2
 
     types = []
-    for path in collect_swift_files(paths):
-        types.extend(index_file(path))
+    files = collect_swift_files(paths)
+    representables = representable_types(files)
+    for path in files:
+        types.extend(index_file(path, representables))
 
     # A type declared across several files (a class plus its extensions) merges into one
     # entry, with its elements in line order per file — the framework looks a screen up by
@@ -366,6 +792,8 @@ def main():
             # Names print with the entry's file, so only the same file's can join.
             if existing["file"] == entry["file"]:
                 existing["names"].extend(entry["names"])
+                if "tabControls" in entry:
+                    existing.setdefault("tabControls", []).extend(entry["tabControls"])
 
     output = {
         "version": INDEX_VERSION,
