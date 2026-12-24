@@ -4846,9 +4846,9 @@ def check_uikit_button_disabled_state(files):
 #                                                 does not contain "Next" (WCAG 2.5.3)
 #   SWIFTUI_BUTTON_LABEL_MATCH     PASS  BB40089  a button named by the text it shows, or whose
 #                                                 .accessibilityLabel shares a word with it
-#   SWIFTUI_CONTROL_LABEL_MISMATCH FAIL  BB40121  a Toggle, Slider, TextField… whose
-#                                                 .accessibilityLabel has no word of the label
-#                                                 people see (WCAG 2.5.3)
+#   SWIFTUI_CONTROL_LABEL_MISMATCH FAIL  BB40121  a Toggle, Slider, Picker, TextField or custom
+#                                                 control whose accessible name does not include
+#                                                 the label people see (WCAG 2.5.3)
 #   SWIFTUI_CONTROL_SHOWS_IMAGE    INFO  —        the control draws an image (an Image, a Label
 #                                                 icon, an `.icon(` helper). Not a row: the XCTest
 #                                                 name rule files a nameless button that draws one
@@ -4949,63 +4949,258 @@ TITLED_CONTROL_RE = re.compile(r'^\s*(Toggle|Stepper|DatePicker|ColorPicker|Link
 LABELLED_CONTROL_RE = re.compile(
     r'^\s*(Toggle|Stepper|DatePicker|ColorPicker|Link|Picker|Slider|TextField|SecureField|TextEditor)\s*[\(\{]')
 HEADING_TEXT_RE = re.compile(r'\.isHeader\b|\.font\s*\(\s*\.(?:largeTitle|title\d?|headline)\b')
+SMALL_PRINT_RE = re.compile(r'\.font\s*\(\s*\.(?:footnote|caption2?)\b')
+LABELS_HIDDEN_RE = re.compile(r'\.labelsHidden\s*\(\s*\)')
+WHEEL_PICKER_RE = re.compile(r'\.pickerStyle\s*\(\s*(?:\.wheel\b|WheelPickerStyle\b)')
+SEARCH_FIELD_RE = re.compile(r'\.accessibilityAddTraits\s*\([^)\n]*\.isSearchField\b')
+REPRESENTATION_RE = re.compile(r'\.accessibilityRepresentation\s*\{')
+VIEW_STRUCT_RE = re.compile(r'^\s*(?:(?:private|fileprivate|public|internal)\s+)*struct\s+(\w+)(?:<[^>]*>)?\s*:[^{]*\bView\b')
+OWN_VIEW_RE = re.compile(r'^\s*([A-Z]\w*)\s*\(')
+CUSTOM_CONTROL_RE = re.compile(
+    r'\.accessibilityAdjustableAction\b|\.accessibilityAction\b|\.onTapGesture\b|\.onLongPressGesture\b'
+    r'|\.(?:gesture|highPriorityGesture|simultaneousGesture)\s*\(')
+ONE_ELEMENT_RE = re.compile(r'\.accessibilityElement\s*\(\s*(?:children\s*:\s*\.ignore\s*)?\)')
+NOT_A_CONTROL_NAME_RE = re.compile(
+    r'\.accessibilityLabel\b|\.accessibilityRepresentation\b|\.accessibilityHidden\b'
+    r'|\.accessibilityAddTraits\s*\([^)\n]*\.is(?:Button|Link|Image|StaticText|Header)\b')
 
 
 def _text_before(lines, i):
     """The words of the Text or Label written just before the control at line i, or of the
-    LabeledContent it is in. "" for a heading, a value, or anything that is not a literal."""
+    LabeledContent it is in. "" for a heading, a value, small print screen readers skip, or
+    anything that is not a literal."""
     j = i - 1
     while j >= 0 and (not lines[j].strip() or lines[j].strip().startswith((".", "//"))):
         j -= 1
     m = re.match(r'\s*(?:Text|Label|LabeledContent)\s*\(\s*"((?:\\.|[^"\\])*)"', lines[j]) if j >= 0 else None
-    if not m or _only_a_value(lines[j]) or HEADING_TEXT_RE.search("\n".join(lines[j:i])):
+    styling = "\n".join(lines[j:i]) if m else ""
+    if not m or _only_a_value(lines[j]) or HEADING_TEXT_RE.search(styling) \
+            or (SMALL_PRINT_RE.search(styling) and AX_HIDDEN_RE.search(styling)):
         return ""
     return m.group(1).strip()
 
 
+def _without_interpolations(text):
+    """The words of a string literal's source without its `\\(value)` parts."""
+    out, k = "", 0
+    while k < len(text):
+        if text.startswith("\\(", k):
+            depth, k = 1, k + 2
+            while k < len(text) and depth:
+                depth += {"(": 1, ")": -1}.get(text[k], 0)
+                k += 1
+            out += " "
+            continue
+        out += text[k]
+        k += 1
+    return out
+
+
+# Words a name can leave out of the visible text and still say all of it: "I agree to the Terms"
+# named "Agree to Terms". LabelInNameWorkflow has the same list.
+FILLER_WORDS = {"a", "an", "and", "at", "by", "for", "i", "in", "is", "it", "me", "my", "of", "on",
+                "or", "our", "the", "this", "to", "we", "with", "you", "your"}
+
+
+def _name_includes(name, visible):
+    """Whether the visible text is in the name, whatever the case, spacing and punctuation, or
+    all its words are, in any order ("Birth date" named "Date of birth"). A remark in parentheses
+    is not part of the label ("Phone (optional)"), and neither is a number it shows ("Volume 50").
+    LabelInNameWorkflow.includes(_:in:) compares the same way."""
+    def words(text):
+        return _spoken_words(text.replace("&", " and "))
+    name, visible = words(name), _without_interpolations(visible)
+    if not words(visible):
+        return True
+    for label in (words(visible), words(re.sub(r'\([^)]*\)', " ", visible)),
+                  " ".join(w for w in words(visible).split() if not w.isdigit())):
+        # "Wi-Fi" and "WiFi" sound the same.
+        if label and (label in name or label.replace(" ", "") in name.replace(" ", "")):
+            return True
+        needed = [w for w in label.split() if w not in FILLER_WORDS]
+        if needed and all(any(_words_match(w, n) for n in name.split()) for w in needed):
+            return True
+    return False
+
+
+# Text that says which kind of control follows, not what the control is for.
+# FormFieldLabelWorkflow has the same list.
+CONTROL_KINDS = {
+    "checkbox", "color picker", "date picker", "page control", "picker", "search bar", "search field", "secure field",
+    "segmented control", "slider", "stepper", "switch", "text area", "text editor", "text field", "text view",
+    "time picker", "toggle", "wheel picker",
+}
+
+
+def _reads_as_label(text):
+    """Text worded like a control's label, not a sentence, a unit ("USD") or a localization key.
+    Same test as FormFieldLabelWorkflow.readsAsLabel."""
+    text = _without_interpolations(text).strip()
+    stripped = text[:-1] if text.endswith(":") else text
+    return len(text) <= 60 and len(stripped) > 2 and any(c.isalpha() for c in stripped) \
+        and not re.search(r'[:—–\n]', stripped) and stripped[-1] not in ".!?…" and not stripped.isupper() \
+        and stripped.lower() not in CONTROL_KINDS \
+        and re.match(r'\w+(?:[._]\w+)+$', text) is None
+
+
+def _own_views(files):
+    """The views each file declares: {path: {name: (is a control with no name of its own, the
+    properties it shows as text)}}, and the same for all files together."""
+    by_file, everywhere = {}, {}
+    for path in files:
+        lines = _without_prose(path.read_text(encoding="utf-8", errors="ignore")).splitlines()
+        found = {}
+        for i, line in enumerate(lines):
+            m = VIEW_STRUCT_RE.match(line)
+            if not m:
+                continue
+            block = "\n".join(lines[i:_view_block_end(lines, i) + 1])
+            is_control = CUSTOM_CONTROL_RE.search(block) is not None and ONE_ELEMENT_RE.search(block) is not None \
+                and NOT_A_CONTROL_NAME_RE.search(block) is None
+            found[m.group(1)] = (is_control, set(re.findall(r'\bText\s*\(\s*(?:self\.)?([a-z]\w*)\s*\)', block)))
+        by_file[path] = found
+        everywhere.update(found)
+    return by_file, everywhere
+
+
+def _shown_by(lines, i, views):
+    """The text the view at line i draws itself: a literal given to a view of the app's own that
+    shows it (`CheckboxView(isOn: $a, text: "Gift wrap")`), or the one text written inside it."""
+    window = modifier_chain_window(lines, i, max_lines=80)
+    m = OWN_VIEW_RE.match(lines[i])
+    if m and m.group(1) in views:
+        head, shown = _button_label_part(window), views[m.group(1)][1]
+        texts = [t for name, t in re.findall(r'(\w+)\s*:\s*"((?:\\.|[^"\\])*)"', head) if name in shown]
+    else:
+        texts = TAB_TITLE_RE.findall(_button_label_part(window))
+    return texts[0].strip() if len(texts) == 1 else ""
+
+
+def _represented_by(lines, code_lines, i):
+    """The line of the view the control at line i stands in for: `CheckboxView(…)` in
+    `CheckboxView(…).accessibilityRepresentation { Toggle(…) }`. None for any other control."""
+    j = _enclosing_opener(code_lines, i)
+    if j is None or not REPRESENTATION_RE.search(code_lines[j]):
+        return None
+    while j > 0 and re.match(r'\s*(?:\.|//|$|[})])', lines[j]):
+        if re.match(r'\s*[})]', lines[j]):
+            # The end of a closure of the same view: go to the line that opened it.
+            depth = _net_depth(code_lines[j])
+            while depth < 0 and j > 0:
+                j -= 1
+                depth += _net_depth(code_lines[j])
+            if not lines[j].strip().startswith("."):
+                break
+        j -= 1
+    return j
+
+
+def _alone_with_its_label(code_lines, i, window_end, is_control):
+    """Whether the view at line i and the text before it are a row or group of their own: no
+    other control beside them (a text above two fields is a heading), no text above that text
+    and no text or image after the control ("Low", slider, "High")."""
+    opener = _enclosing_opener(code_lines, i)
+    if opener is None or re.match(r'\s*ZStack\b', code_lines[opener]):
+        return False
+    end = _view_block_end(code_lines, opener)
+    if any(is_control(code_lines[k]) for k in range(opener, end) if not i <= k <= window_end):
+        return False
+    after = next((l for l in code_lines[window_end + 1:end] if l.strip() and not l.strip().startswith("//")), "")
+    if re.match(r'\s*(?:Text|Image|Label)\s*\(', after) and not _only_a_value(after):
+        return False
+    texts, j = 0, opener + 1
+    while j < i:
+        stop = modifier_chain_window(code_lines, j, max_lines=i - j)[-1][0] if code_lines[j].strip() else j
+        if re.match(r'\s*Text\s*\(', code_lines[j]) and not AX_HIDDEN_RE.search("\n".join(code_lines[j:stop + 1])):
+            texts += 1
+        j = max(stop, j) + 1
+    return texts <= 1
+
+
 def check_swiftui_control_label_mismatch(files):
     findings = []
-    for path in files:
+    swiftui = [p for p in files if "import SwiftUI" in p.read_text(encoding="utf-8", errors="ignore")]
+    views_by_file, all_views = _own_views(swiftui)
+    for path in swiftui:
         text = path.read_text(encoding="utf-8", errors="ignore")
-        if "import SwiftUI" not in text:
-            continue
         lines = text.splitlines()
         code_lines = _without_prose(text).splitlines()
+        views = {**all_views, **views_by_file[path]}
+
+        def is_control(line):
+            own = OWN_VIEW_RE.match(line)
+            return FORM_CONTROL_RE.match(line) is not None or OWN_FIELD_RE.match(line) is not None \
+                or (own is not None and views.get(own.group(1), (False,))[0])
+
         seen = set()
         for i, line in enumerate(lines):
             m = LABELLED_CONTROL_RE.match(line)
-            if not m:
+            own_view = None if m else OWN_VIEW_RE.match(line)
+            if not m and not (own_view and views.get(own_view.group(1), (False,))[0]):
                 continue
+            kind = m.group(1) if m else own_view.group(1)
             window = modifier_chain_window(lines, i, max_lines=60)
             chain = modifiers_at_depth_zero_keep_strings(window)
-            label = ACCESSIBILITY_LABEL_RE.search(chain)
-            name = label.group(1).strip() if label else ""
-            if not name or name.lower() in GENERIC_NAMES or AX_HIDDEN_RE.search(chain) \
-                    or SEGMENTED_PICKER_RE.search(chain):
+            if AX_HIDDEN_RE.search(chain) or SEGMENTED_PICKER_RE.search(chain):
                 continue
             anchor = _own_src(window, lines)
             if anchor is None or anchor in seen:
                 continue
 
-            kind = m.group(1)
-            head = line + (lines[i + 1].strip() if line.rstrip().endswith("(") and i + 1 < len(lines) else "")
-            title = re.match(r'\s*\w+\s*\(\s*"((?:\\.|[^"\\])*)"', head)
-            own = title.group(1).strip() if title else ""
-            if not own and TITLED_CONTROL_RE.match(line):
-                own = " ".join(TAB_TITLE_RE.findall(_button_label_part(window))).strip()
-            draws_title = TITLED_CONTROL_RE.match(line) is not None and not ICON_ONLY_RE.search(chain) \
-                and not re.search(r'\.labelsHidden\s*\(\s*\)', chain) and not _labels_hidden_around(code_lines, i)
-            visible = own if draws_title else ""
-            if not visible and _labelled_above(code_lines, i, name):
-                visible = _text_before(lines, i)
+            own = ""
+            if m:
+                head = line + (lines[i + 1].strip() if line.rstrip().endswith("(") and i + 1 < len(lines) else "")
+                title = re.match(r'\s*\w+\s*\(\s*"((?:\\.|[^"\\])*)"', head)
+                own = title.group(1).strip() if title else ""
+                if not own and TITLED_CONTROL_RE.match(line):
+                    own = " ".join(TAB_TITLE_RE.findall(_button_label_part(window))).strip()
+            represented = _represented_by(lines, code_lines, i)
+            is_field = kind in ("TextField", "SecureField")
+            title_hidden = LABELS_HIDDEN_RE.search(chain) is not None or _labels_hidden_around(code_lines, i) \
+                or (kind == "Picker" and WHEEL_PICKER_RE.search(chain) is not None)
+
+            # The name is the label the app sets, or else a title that is read but not drawn.
+            label = ACCESSIBILITY_LABEL_RE.search(chain)
+            if label:
+                name = label.group(1).strip()
+            elif ".accessibilityLabel" in chain or is_field or not (title_hidden or represented is not None) \
+                    or "\\(" in own:
+                continue
+            else:
+                name = own
+            if not name or name.lower() in GENERIC_NAMES:
+                continue
+
+            strict = True
+            if represented is not None:
+                visible, place = _shown_by(lines, represented, views), represented
+            else:
+                draws_title = TITLED_CONTROL_RE.match(line) is not None and not ICON_ONLY_RE.search(chain) \
+                    and not title_hidden
+                visible, place = own if draws_title else _shown_by(lines, i, views) if own_view else "", i
+            if not visible and _labelled_above(code_lines, place, name):
+                visible = _text_before(lines, place)
+                end = window[-1][0] if represented is None \
+                    else modifier_chain_window(lines, represented, max_lines=80)[-1][0]
+                strict = _alone_with_its_label(code_lines, place, end, is_control)
+            # What a search field shows is its placeholder. In any other field that is often an
+            # example of what to type.
+            if not visible and is_field and SEARCH_FIELD_RE.search(chain):
+                visible = own
+            if not visible or _name_includes(name, visible):
+                continue
+            # A text that shares the group with other controls, or is not worded like a label, may
+            # not be this control's: only a name with none of its words is reported.
+            if not (strict and _reads_as_label(visible)) and _shares_a_word(visible, name):
+                continue
             # A field's own title is its placeholder: also on screen, so a name that has it is fine.
-            if not visible or _shares_a_word(visible, name) or (own and _shares_a_word(own, name)):
+            if own and visible != own and not title_hidden and represented is None and _shares_a_word(own, name):
                 continue
             seen.add(anchor)
             findings.append({"check": "SWIFTUI_CONTROL_LABEL_MISMATCH", "severity": "FAIL", "file": path,
                              "line": anchor + 1, "element": name,
                              "detail": f"{kind} shows '{visible}' but its accessible name is '{name}' — "
-                                       f"they have no word in common"})
+                                       f"the name does not include the visible text"})
     return findings
 
 
