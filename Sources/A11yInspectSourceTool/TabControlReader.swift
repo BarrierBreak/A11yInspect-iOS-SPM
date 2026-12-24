@@ -67,13 +67,14 @@ struct TabControlReader {
     private static let helperParameterRE = regex(#"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*String\s*\z"#)
     private static let functionRE = regex(#"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#)
     private static let functionResultRE = regex(#"^\s*(?:->[^{}()=;]*)?\{"#)
+    private static let localRE = regex(#"^\s*(?:let|var)\b"#)
     private static let calledRE = regex(#"([A-Za-z_][A-Za-z0-9_]*)\s*\z"#)
     private static let makesSegmentsRE = regex(#"\bUISegmentedControl\s*\(\s*items\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"#)
     private static let wordRE = regex(#"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*:)"#)
     private static let goesOnRE = regex(#"^\s*[,)]"#)
     /// Code that may name or change a segment once it is made: all but reading an image's label.
     private static let changesSegmentRE = regex(
-        #"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment|removeSegment|removeAllSegments)\b"#
+        #"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment\b(?!\s*\(\s*withTitle\b)|removeSegment|removeAllSegments)\b"#
         + #"|\bimageForSegment\b(?!\s*\([^()]*\)\s*[?!]?\s*\.\s*accessibilityLabel\b(?!\s*=(?!=)))"#)
     private static let uiKitTabsRE = regex(#"\b(?:UISegmentedControl|UITabBar)\b"#)
     private static let tabCallRE = regex(#"^\s*Tab\s*[({]"#)
@@ -514,7 +515,14 @@ struct TabControlReader {
         }
         for open in representableCalls() { found[open] = ("uikit", []) }
 
+        // A control whose segments are added later: only that it is there.
+        let empty = Set(closing.compactMap { open, close in
+            text[open] == "(" && called(open) == "UISegmentedControl" && slice(open + 1, close).allSatisfy(\.isWhitespace) ? open : nil
+        })
+        for open in empty { segments[open] = ("segments", []) }
+
         var groups: [Group] = []
+        var emptyGroups: [Group] = []
         let all = found.merging(segments) { control, _ in control }
         for open in all.keys.sorted() {
             let (kind, items) = all[open]!
@@ -524,18 +532,23 @@ struct TabControlReader {
             if found[block] != nil, Self.matches(Self.wrapperRE, opening) { continue }
             let ids = identifiers(open, isControl: { found[$0] != nil })
             if ["list", "segments", "uikit"].contains(kind), ids.isEmpty { continue }
-            groups.append(Group(line: lineOf[open], kind: kind,
-                                repeats: (kind == "picker" || kind == "tab") && Self.matches(Self.forEachRE, opening),
-                                ids: ids, items: items))
+            let group = Group(line: lineOf[open], kind: kind,
+                              repeats: (kind == "picker" || kind == "tab") && Self.matches(Self.forEachRE, opening),
+                              ids: ids, items: items)
+            if empty.contains(open) { emptyGroups.append(group) } else { groups.append(group) }
         }
-        return groups
+        let knownIDs = Set(groups.flatMap(\.ids))
+        return groups + emptyGroups.filter { knownIDs.isDisjoint(with: $0.ids) }
     }
 
     /// The literals written around a control, outside any block or array, up to its member.
     private func identifiers(_ open: Int, isControl: (Int) -> Bool) -> [String] {
         var ids: [String] = []
         var inner = open
-        while let (block, statement) = enclosingStatement(inner) {
+        while let (block, whole) = enclosingStatement(inner) {
+            // One of an array of cases, `[Case(id: "a", build: { ... }), ...]`: only its own.
+            let element = arrayElement(inner, block)
+            let statement = element ?? whole
             var hidden: [Span] = []
             var i = statement.start
             while i < statement.end {
@@ -557,9 +570,23 @@ struct TabControlReader {
                 && !hidden.contains(where: { $0.start < literal.position && literal.position < $0.end }) {
                 ids.append(literal.text)
             }
-            if Self.matches(Self.memberRE, openingText(statement)) || isControl(block) { return ids }
+            let opening = openingText(statement)
+            // A local constant with no literal of its own may be the one thing a closure makes.
+            let isMember = Self.matches(Self.memberRE, opening) && (!ids.isEmpty || !Self.matches(Self.localRE, opening))
+            if element != nil || isMember || isControl(block) { return ids }
             inner = block
         }
         return ids
+    }
+
+    /// The element holding a bracket of the outermost array between it and the block around it.
+    private func arrayElement(_ open: Int, _ block: Int) -> Span? {
+        var element: Span?
+        var around = parent[open] ?? -1
+        while around != -1, around != block {
+            if text[around] == "[" { element = parts(around, [","]).first { $0.start <= open && open < $0.end } }
+            around = parent[around] ?? -1
+        }
+        return element
     }
 }

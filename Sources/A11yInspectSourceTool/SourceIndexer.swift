@@ -325,6 +325,8 @@ enum SourceIndexer {
     static func index(files: [URL]) -> String {
         var order: [String] = []
         var merged: [String: TypeEntry] = [:]
+        // Tab controls of a private type another file has one of the same name: only their file counts.
+        var others: [TypeEntry] = []
         let representables = Set(files.flatMap { file in
             (try? String(contentsOf: file, encoding: .utf8)).map(TabControlReader.representableTypes) ?? []
         })
@@ -339,12 +341,18 @@ enum SourceIndexer {
                     if merged[entry.type]!.file == entry.file {
                         merged[entry.type]!.names.append(contentsOf: entry.names)
                         merged[entry.type]!.tabControls.append(contentsOf: entry.tabControls)
+                    } else if !entry.tabControls.isEmpty {
+                        others.append(entry)
                     }
                 }
             }
         }
-        let types = order.map { merged[$0]! }.sorted {
+        var types = order.map { merged[$0]! }.sorted {
             $0.type.unicodeScalars.lexicographicallyPrecedes($1.type.unicodeScalars)
+        }
+        for entry in others {
+            guard let host = types.firstIndex(where: { $0.file == entry.file }) else { continue }
+            types[host].tabControls.append(contentsOf: entry.tabControls)
         }
         return render(types)
     }

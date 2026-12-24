@@ -244,12 +244,14 @@ HELPER_BODY_RE = re.compile(
 HELPER_PARAMETER_RE = re.compile(r"\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*String\s*")
 FUNCTION_RE = re.compile(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 FUNCTION_RESULT_RE = re.compile(r"\s*(?:->[^{}()=;]*)?\{")
+LOCAL_RE = re.compile(r"\s*(?:let|var)\b")
+EMPTY_SEGMENTS_RE = re.compile(r"\bUISegmentedControl\s*(\()\s*\)")
 CALLED_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\Z")
 MAKES_SEGMENTS_RE = re.compile(r"\bUISegmentedControl\s*\(\s*items\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
 WORD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*:)")
 # Code that may name or change a segment once it is made: all but reading an image's label.
 CHANGES_SEGMENT_RE = re.compile(
-    r"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment|removeSegment|removeAllSegments)\b"
+    r"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment\b(?!\s*\(\s*withTitle\b)|removeSegment|removeAllSegments)\b"
     r"|\bimageForSegment\b(?!\s*\([^()]*\)\s*[?!]?\s*\.\s*accessibilityLabel\b(?!\s*=(?!=)))"
 )
 UIKIT_TABS_RE = re.compile(r"\b(?:UISegmentedControl|UITabBar)\b")
@@ -641,7 +643,13 @@ class TabControlReader:
             if match.group(1) in self.representables and match.end() - 1 in self.closing:
                 found[match.end() - 1] = ("uikit", [])
 
+        # A control whose segments are added later: only that it is there.
+        empty = {match.start(1) for match in EMPTY_SEGMENTS_RE.finditer("".join(self.text))}
+        for open_ in empty:
+            segments[open_] = ("segments", [])
+
         groups = []
+        empty_groups = []
         for open_ in sorted({**found, **segments}):
             kind, items = found.get(open_) or segments[open_]
             block, statement = self._enclosing_statement(open_)
@@ -654,12 +662,13 @@ class TabControlReader:
             ids = self._identifiers(open_, found)
             if kind in ("list", "segments", "uikit") and not ids:
                 continue
-            groups.append({
+            (empty_groups if open_ in empty else groups).append({
                 "line": self.line_of[open_], "kind": kind,
                 "repeats": kind in ("picker", "tab") and FOR_EACH_RE.match(opening) is not None,
                 "ids": ids, "items": items,
             })
-        return groups
+        known_ids = {i for group in groups for i in group["ids"]}
+        return groups + [group for group in empty_groups if known_ids.isdisjoint(group["ids"])]
 
     def _is_outer_array(self, open_):
         around = self.parent[open_]
@@ -675,6 +684,9 @@ class TabControlReader:
             block, statement = self._enclosing_statement(inner)
             if statement is None:
                 return ids
+            # One of an array of cases, `[Case(id: "a", build: { ... }), ...]`: only its own.
+            element = self._array_element(inner, block)
+            statement = element or statement
             i = statement[0]
             hidden = []
             while i < statement[1]:
@@ -690,9 +702,22 @@ class TabControlReader:
                 if value not in ids \
                         and not any(a < position < b for a, b in hidden):
                     ids.append(value)
-            if MEMBER_RE.match(self._opening_text(statement)) or block in found:
+            opening = self._opening_text(statement)
+            # A local constant with no literal of its own may be the one thing a closure makes.
+            is_member = MEMBER_RE.match(opening) and (ids or not LOCAL_RE.match(opening))
+            if element or is_member or block in found:
                 return ids
             inner = block
+
+    def _array_element(self, open_, block):
+        """The element holding a bracket of the outermost array between it and the block around it."""
+        element = None
+        around = self.parent[open_]
+        while around not in (-1, block):
+            if self.text[around] == "[":
+                element = next((part for part in self._parts(around, ",") if part[0] <= open_ < part[1]), None)
+            around = self.parent[around]
+        return element
 
 
 def index_file(path, representables=frozenset()):
@@ -870,6 +895,8 @@ def main():
     # entry, with its elements in line order per file — the framework looks a screen up by
     # class name and expects one list back.
     merged = {}
+    # Tab controls of a private type another file has one of the same name: only their file counts.
+    others = []
     for entry in types:
         existing = merged.get(entry["type"])
         if existing is None:
@@ -881,6 +908,12 @@ def main():
                 existing["names"].extend(entry["names"])
                 if "tabControls" in entry:
                     existing.setdefault("tabControls", []).extend(entry["tabControls"])
+            elif "tabControls" in entry:
+                others.append(entry)
+    for entry in others:
+        host = next((e for _, e in sorted(merged.items()) if e["file"] == entry["file"]), None)
+        if host is not None:
+            host.setdefault("tabControls", []).extend(entry["tabControls"])
 
     output = {
         "version": INDEX_VERSION,
