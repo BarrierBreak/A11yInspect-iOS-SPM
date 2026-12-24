@@ -4844,6 +4844,11 @@ def check_uikit_button_disabled_state(files):
 #
 #   SWIFTUI_BUTTON_LABEL_MISMATCH  FAIL  BB40088  Button("Next") with .accessibilityLabel that
 #                                                 does not contain "Next" (WCAG 2.5.3)
+#   SWIFTUI_BUTTON_LABEL_MATCH     PASS  BB40089  a button named by the text it shows, or whose
+#                                                 .accessibilityLabel shares a word with it
+#   SWIFTUI_CONTROL_LABEL_MISMATCH FAIL  BB40121  a Toggle, Slider, TextField… whose
+#                                                 .accessibilityLabel has no word of the label
+#                                                 people see (WCAG 2.5.3)
 #   SWIFTUI_CONTROL_SHOWS_IMAGE    INFO  —        the control draws an image (an Image, a Label
 #                                                 icon, an `.icon(` helper). Not a row: the XCTest
 #                                                 name rule files a nameless button that draws one
@@ -4919,6 +4924,91 @@ def _button_label_part(window):
     return "\n".join(out)
 
 
+# Names that say what a control is, not what it does. They are a defect of their own (BB40124),
+# so they are not compared with the visible label. Same words as ButtonNameRules.genericWords.
+GENERIC_NAMES = {"button", "image", "icon", "untitled", "label", "view",
+                 "control", "item", "element", "widget", "cell", "row"}
+ICON_ONLY_RE = re.compile(r'\.labelStyle\s*\(\s*(?:\.iconOnly\b|IconOnlyLabelStyle\b)')
+AX_HIDDEN_RE = re.compile(r'\.accessibilityHidden\s*\(\s*true\s*\)')
+
+
+def _button_visible_text(line, window):
+    """The words a Button shows: its title, or the literal text in its label closure. "" when it
+    shows none, or none that can be read here."""
+    if ICON_ONLY_RE.search("\n".join(l for _, l in window)):
+        return ""
+    title = BUTTON_TITLE_HEAD_RE.search(line)
+    if title:
+        return title.group(1).strip()
+    return " ".join(TAB_TITLE_RE.findall(_button_label_part(window))).strip()
+
+
+# Controls that draw their own title on iOS. A Picker shows its only in some styles, and a
+# Slider or text field never does.
+TITLED_CONTROL_RE = re.compile(r'^\s*(Toggle|Stepper|DatePicker|ColorPicker|Link)\s*[\(\{]')
+LABELLED_CONTROL_RE = re.compile(
+    r'^\s*(Toggle|Stepper|DatePicker|ColorPicker|Link|Picker|Slider|TextField|SecureField|TextEditor)\s*[\(\{]')
+HEADING_TEXT_RE = re.compile(r'\.isHeader\b|\.font\s*\(\s*\.(?:largeTitle|title\d?|headline)\b')
+
+
+def _text_before(lines, i):
+    """The words of the Text or Label written just before the control at line i, or of the
+    LabeledContent it is in. "" for a heading, a value, or anything that is not a literal."""
+    j = i - 1
+    while j >= 0 and (not lines[j].strip() or lines[j].strip().startswith((".", "//"))):
+        j -= 1
+    m = re.match(r'\s*(?:Text|Label|LabeledContent)\s*\(\s*"((?:\\.|[^"\\])*)"', lines[j]) if j >= 0 else None
+    if not m or _only_a_value(lines[j]) or HEADING_TEXT_RE.search("\n".join(lines[j:i])):
+        return ""
+    return m.group(1).strip()
+
+
+def check_swiftui_control_label_mismatch(files):
+    findings = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "import SwiftUI" not in text:
+            continue
+        lines = text.splitlines()
+        code_lines = _without_prose(text).splitlines()
+        seen = set()
+        for i, line in enumerate(lines):
+            m = LABELLED_CONTROL_RE.match(line)
+            if not m:
+                continue
+            window = modifier_chain_window(lines, i, max_lines=60)
+            chain = modifiers_at_depth_zero_keep_strings(window)
+            label = ACCESSIBILITY_LABEL_RE.search(chain)
+            name = label.group(1).strip() if label else ""
+            if not name or name.lower() in GENERIC_NAMES or AX_HIDDEN_RE.search(chain) \
+                    or SEGMENTED_PICKER_RE.search(chain):
+                continue
+            anchor = _own_src(window, lines)
+            if anchor is None or anchor in seen:
+                continue
+
+            kind = m.group(1)
+            head = line + (lines[i + 1].strip() if line.rstrip().endswith("(") and i + 1 < len(lines) else "")
+            title = re.match(r'\s*\w+\s*\(\s*"((?:\\.|[^"\\])*)"', head)
+            own = title.group(1).strip() if title else ""
+            if not own and TITLED_CONTROL_RE.match(line):
+                own = " ".join(TAB_TITLE_RE.findall(_button_label_part(window))).strip()
+            draws_title = TITLED_CONTROL_RE.match(line) is not None and not ICON_ONLY_RE.search(chain) \
+                and not re.search(r'\.labelsHidden\s*\(\s*\)', chain) and not _labels_hidden_around(code_lines, i)
+            visible = own if draws_title else ""
+            if not visible and _labelled_above(code_lines, i, name):
+                visible = _text_before(lines, i)
+            # A field's own title is its placeholder: also on screen, so a name that has it is fine.
+            if not visible or _shares_a_word(visible, name) or (own and _shares_a_word(own, name)):
+                continue
+            seen.add(anchor)
+            findings.append({"check": "SWIFTUI_CONTROL_LABEL_MISMATCH", "severity": "FAIL", "file": path,
+                             "line": anchor + 1, "element": name,
+                             "detail": f"{kind} shows '{visible}' but its accessible name is '{name}' — "
+                                       f"they have no word in common"})
+    return findings
+
+
 def check_swiftui_button_name_source(files):
     findings = []
     for path in files:
@@ -4956,6 +5046,15 @@ def check_swiftui_button_name_source(files):
                     add("SWIFTUI_BUTTON_LABEL_MISMATCH", "FAIL", anchor, label,
                         f"Button shows '{visible}' but its accessible name is '{label}' — "
                         f"they have no word in common")
+                shown = _button_visible_text(line, window)
+                chain = modifiers_at_depth_zero_keep_strings(window)
+                if shown and _spoken_words(shown) and not AX_HIDDEN_RE.search(chain):
+                    if ".accessibilityLabel" not in chain:
+                        add("SWIFTUI_BUTTON_LABEL_MATCH", "PASS", anchor, shown,
+                            f"Button shows '{shown}' and uses it as its accessible name")
+                    elif label and label.lower() not in GENERIC_NAMES and _shares_a_word(shown, label):
+                        add("SWIFTUI_BUTTON_LABEL_MATCH", "PASS", anchor, label,
+                            f"Button shows '{shown}' and its accessible name '{label}' has a word of it")
                 if IMAGE_CONTENT_RE.search(_button_label_part(window)):
                     add("SWIFTUI_CONTROL_SHOWS_IMAGE", "INFO", anchor, label, "button draws an image")
             elif IMAGE_CONTENT_RE.search(whole) or IMAGE_HEAD_RE.match(line):
@@ -6896,6 +6995,7 @@ def main():
         + check_swiftui_batch5_rules(files)
         + check_swiftui_focus_redirect(files)
         + check_swiftui_button_name_source(files)
+        + check_swiftui_control_label_mismatch(files)
         + state_defects
         + state_verifies
     )
