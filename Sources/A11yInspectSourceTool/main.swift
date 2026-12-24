@@ -3,9 +3,13 @@
 //  A11yInspectSourceTool
 //
 //  The command the A11yInspectSourceIndex plugin runs on every build of a client app. It
-//  writes the two files the framework reads from the app bundle:
+//  writes the files the framework reads from the app bundle:
 //
 //    a11y_source_index.json     line numbers for findings (SourceIndexer.swift, native Swift)
+//    a11y_source_index_plugin.json
+//                               the same index again. An app that kept its old Run Script
+//                               phase overwrites the first with that script's older index,
+//                               so the framework reads this one when it is there
 //    source_lint_findings.json  role/state source rules (Scripts/source_role_linter.py)
 //    source_lint_findings_xctest.json
 //                               the same, run with `--xctest`: read only by the XCTest
@@ -18,7 +22,7 @@
 //  Usage:
 //    A11yInspectSourceTool index <directory-or-file> [...]       index JSON to stdout
 //    A11yInspectSourceTool build --index-out <file> --lint-out <file>
-//                                [--xctest-lint-out <file>]
+//                                [--xctest-lint-out <file>] [--plugin-index-out <file>]
 //                                [--linter <source_role_linter.py>] -- <swift files...>
 //
 
@@ -94,6 +98,7 @@ func runLinter(script: String, files: [String], xctest: Bool = false) -> String?
 
 func build(_ args: [String]) -> Int32 {
     var indexOut: String?
+    var pluginIndexOut: String?
     var lintOut: String?
     var xctestLintOut: String?
     var linter: String?
@@ -102,6 +107,7 @@ func build(_ args: [String]) -> Int32 {
     while i < args.count {
         switch args[i] {
         case "--index-out" where i + 1 < args.count: indexOut = args[i + 1]; i += 2
+        case "--plugin-index-out" where i + 1 < args.count: pluginIndexOut = args[i + 1]; i += 2
         case "--lint-out" where i + 1 < args.count: lintOut = args[i + 1]; i += 2
         case "--xctest-lint-out" where i + 1 < args.count: xctestLintOut = args[i + 1]; i += 2
         case "--linter" where i + 1 < args.count: linter = args[i + 1]; i += 2
@@ -118,7 +124,9 @@ func build(_ args: [String]) -> Int32 {
 
     let swiftFiles = SourceIndexer.walkOrder(
         files.filter { $0.hasSuffix(".swift") }.map { URL(fileURLWithPath: $0) })
-    guard write(SourceIndexer.index(files: swiftFiles), to: indexOut) else { return 1 }
+    let index = SourceIndexer.index(files: swiftFiles)
+    guard write(index, to: indexOut) else { return 1 }
+    if let pluginIndexOut, !write(index, to: pluginIndexOut) { return 1 }
 
     var lint = "[]\n"
     if let linter, !swiftFiles.isEmpty,

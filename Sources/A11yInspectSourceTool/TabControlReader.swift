@@ -10,7 +10,8 @@ import Foundation
 /// The tab controls written in one file: each segmented Picker, TabView or custom strip, with
 /// its items in order and the literals that may be its identifier. A control is recognized by
 /// its items (`.tag(...)`, `.tabItem {...}`, `Tab(...)`, or an array of views), because an app
-/// often builds it with a helper of its own, `segmented(...) { ... }`.
+/// often builds it with a helper of its own, `segmented(...) { ... }`. In a file that uses
+/// UISegmentedControl or UITabBar, an array given to a call is also read, as "segments".
 struct TabControlReader {
 
     struct Item {
@@ -55,6 +56,26 @@ struct TabControlReader {
         #"^\s*(?:@[A-Za-z]+(?:\([^()]*\))?\s*|(?:public|internal|private|fileprivate|final|open|static|lazy|"#
             + #"override|mutating|nonisolated)\s+)*(?:var|let|func|init|struct|class|enum|extension|actor)\b"#)
     private static let viewCallRE = regex(#"^\s*(?:AnyView|Text|Image|Label|Button)\s*\("#)
+    /// A UIKit segment that is nothing but an SF Symbol: `UIImage(systemName: "map")!`, or a call
+    /// of a helper that does only that: `symbol("map")`.
+    private static let symbolConfiguration = #"(?:,\s*withConfiguration\s*:(?:[^(){}"]|\([^(){}"]*\))*)?\)\s*!?\s*"#
+    private static let symbolSegmentRE = regex(#"^\s*UIImage\s*\(\s*systemName\s*:\s*"[^" ]+"\s*"# + symbolConfiguration + #"\z"#)
+    private static let helperSegmentRE = regex(
+        #"^\s*(?:self\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?"[^" ]+"\s*\)\s*\z"#)
+    private static let helperBodyRE = regex(
+        #"^\s*(?:return\s+)?UIImage\s*\(\s*systemName\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*"# + symbolConfiguration + #"\z"#)
+    private static let helperParameterRE = regex(#"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*String\s*\z"#)
+    private static let functionRE = regex(#"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#)
+    private static let functionResultRE = regex(#"^\s*(?:->[^{}()=;]*)?\{"#)
+    private static let calledRE = regex(#"([A-Za-z_][A-Za-z0-9_]*)\s*\z"#)
+    private static let makesSegmentsRE = regex(#"\bUISegmentedControl\s*\(\s*items\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"#)
+    private static let wordRE = regex(#"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*:)"#)
+    private static let goesOnRE = regex(#"^\s*[,)]"#)
+    /// Code that may name or change a segment once it is made: all but reading an image's label.
+    private static let changesSegmentRE = regex(
+        #"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment|removeSegment|removeAllSegments)\b"#
+        + #"|\bimageForSegment\b(?!\s*\([^()]*\)\s*[?!]?\s*\.\s*accessibilityLabel\b(?!\s*=(?!=)))"#)
+    private static let uiKitTabsRE = regex(#"\b(?:UISegmentedControl|UITabBar)\b"#)
     private static let tabCallRE = regex(#"^\s*Tab\s*[({]"#)
     private static let forEachRE = regex(#"^\s*ForEach\b"#)
     private static let conditionRE = regex(#"^\s*(?:if|else|switch|guard)\b"#)
@@ -105,6 +126,9 @@ struct TabControlReader {
     /// spaces replaced by "x", so brackets match and a blank title still looks blank.
     private var text: [Unicode.Scalar] = []
     private var lineOf: [Int] = []
+    private var usesUIKitTabs = false
+    private var changesSegments = false
+    private var functions: [String: [(parameters: String, body: String)?]] = [:]
     /// Each literal with the position of its closing quote.
     private var literals: [(position: Int, text: String)] = []
     /// The same by the position of the opening quote.
@@ -121,6 +145,12 @@ struct TabControlReader {
         self.representables = representables
         mask(lines)
         matchBrackets()
+        let all = slice(0, text.count)
+        usesUIKitTabs = Self.matches(Self.uiKitTabsRE, all)
+        if usesUIKitTabs {
+            changesSegments = Self.matches(Self.changesSegmentRE, all)
+            if !changesSegments { functions = readFunctions() }
+        }
     }
 
     private mutating func mask(_ lines: [String]) {
@@ -397,8 +427,62 @@ struct TabControlReader {
         }
     }
 
+    /// The parameters and body of each function in the file, by name; nil for one not understood.
+    private func readFunctions() -> [String: [(parameters: String, body: String)?]] {
+        // One UTF-16 unit for each scalar, so that a match's position is a position here.
+        var units = String.UnicodeScalarView()
+        units.append(contentsOf: text.map { $0.value > 0xFFFF ? "x" : $0 })
+        let all = String(units), ns = all as NSString
+        var functions: [String: [(parameters: String, body: String)?]] = [:]
+        for match in Self.functionRE.matches(in: all, range: NSRange(location: 0, length: ns.length)) {
+            let paren = match.range.location + match.range.length - 1
+            var function: (parameters: String, body: String)?
+            if let close = closing[paren],
+               let result = Self.functionResultRE.firstMatch(in: all, range: NSRange(location: close + 1, length: ns.length - close - 1)) {
+                let start = result.range.location + result.range.length
+                if let end = closing[start - 1] { function = (slice(paren + 1, close), slice(start, end)) }
+            }
+            functions[ns.substring(with: match.range(at: 1)), default: []].append(function)
+        }
+        return functions
+    }
+
+    /// Whether an array of images goes into a segmented control as it is, and nothing touches
+    /// them after: `UISegmentedControl(items: [...])`, or a function that only passes them on.
+    private func leavesUnnamed(_ open: Int) -> Bool {
+        guard !changesSegments, let paren = parent[open], let close = closing[open],
+              Self.matches(Self.goesOnRE, slice(close + 1, close + 200)),
+              let called = Self.firstGroups(Self.calledRE, slice(max(0, paren - 200), paren)).first else { return false }
+        if called == "UISegmentedControl" { return true }
+        guard let functions = functions[called] else { return false }
+        return functions.allSatisfy { $0.map(Self.onlyMakesSegments) == true }
+    }
+
+    private static func onlyMakesSegments(_ function: (parameters: String, body: String)) -> Bool {
+        let made = firstGroups(makesSegmentsRE, function.body)
+        return made.count == 1 && function.parameters.filter { $0 == "[" }.count == 1
+            && matches(regex(#"\b"# + made[0] + #"\s*:\s*\["#), function.parameters)
+            && firstGroups(wordRE, function.body).filter { $0 == made[0] }.count == 1
+    }
+
+    /// The SF Symbol a segment shows with no label, or "" when that is not certain.
+    private func bareSymbol(_ part: Span) -> String {
+        let written = slice(part.start, part.end)
+        if !Self.matches(Self.symbolSegmentRE, written) {
+            guard let helper = Self.firstGroups(Self.helperSegmentRE, written).first, let functions = functions[helper],
+                  functions.allSatisfy({ function in
+                      guard let function, let parameter = Self.firstGroups(Self.helperParameterRE, function.parameters).first
+                      else { return false }
+                      return Self.firstGroups(Self.helperBodyRE, function.body).first == parameter
+                  }) else { return "" }
+        }
+        return text[part.start..<part.end].firstIndex(of: "\"").flatMap { literalAt[$0] } ?? ""
+    }
+
     func groups() -> [Group] {
         var found: [Int: (kind: String, items: [Item])] = [:]
+        // Kept apart: one inside a Picker's ForEach must not hide the Picker.
+        var segments: [Int: (kind: String, items: [Item])] = [:]
         for open in closing.keys.sorted() {
             if text[open] == "{" {
                 let parts = parts(open, ["\n", ";"])
@@ -410,11 +494,17 @@ struct TabControlReader {
                 found[open] = (kind, items.count == parts.count && isWholeList(open) ? items.map(\.item) : [])
             } else if text[open] == "[", isOuterArray(open) {
                 let parts = parts(open, [","])
-                guard parts.count > 1, parts.allSatisfy({ Self.matches(Self.viewCallRE, openingText($0)) }) else { continue }
-                found[open] = ("list", parts.map {
-                    Item(line: lineOf[$0.start], image: Self.matches(Self.drawsImageRE, slice($0.start, $0.end)), symbol: "",
-                         isText: false, title: "", unnamedSymbol: false, emptyLabel: false)
-                })
+                guard parts.count > 1 else { continue }
+                let isList = parts.allSatisfy { Self.matches(Self.viewCallRE, openingText($0)) }
+                guard isList || usesUIKitTabs && text[parent[open] ?? open] == "(" else { continue }
+                let bare = !isList && leavesUnnamed(open)
+                let items = parts.map { part in
+                    let written = slice(part.start, part.end)
+                    let symbol = bare ? bareSymbol(part) : ""
+                    return Item(line: lineOf[part.start], image: Self.matches(Self.drawsImageRE, written), symbol: symbol,
+                                isText: false, title: "", unnamedSymbol: !symbol.isEmpty, emptyLabel: false)
+                }
+                if isList { found[open] = ("list", items) } else { segments[open] = ("segments", items) }
             }
         }
         // A Picker whose items have no tag, which a ForEach's don't need: only that it is there.
@@ -425,14 +515,15 @@ struct TabControlReader {
         for open in representableCalls() { found[open] = ("uikit", []) }
 
         var groups: [Group] = []
-        for open in found.keys.sorted() {
-            let (kind, items) = found[open]!
+        let all = found.merging(segments) { control, _ in control }
+        for open in all.keys.sorted() {
+            let (kind, items) = all[open]!
             guard let (block, statement) = enclosingStatement(open) else { continue }
             let opening = openingText(statement)
             // Part of the control around it, whose own entry says it is not a plain list.
             if found[block] != nil, Self.matches(Self.wrapperRE, opening) { continue }
             let ids = identifiers(open, isControl: { found[$0] != nil })
-            if kind == "list" || kind == "uikit", ids.isEmpty { continue }
+            if ["list", "segments", "uikit"].contains(kind), ids.isEmpty { continue }
             groups.append(Group(line: lineOf[open], kind: kind,
                                 repeats: (kind == "picker" || kind == "tab") && Self.matches(Self.forEachRE, opening),
                                 ids: ids, items: items))

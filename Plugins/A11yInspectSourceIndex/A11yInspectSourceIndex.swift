@@ -8,7 +8,8 @@
 //    Target > Build Phases > Run Build Tool Plug-ins > + > A11yInspectSourceIndex
 //
 //  On every build it runs A11yInspectSourceTool over the target's Swift files and adds
-//  a11y_source_index.json, source_lint_findings.json and source_lint_findings_xctest.json
+//  a11y_source_index.json, a11y_source_index_plugin.json (the same index, under a name an old
+//  Run Script phase does not overwrite), source_lint_findings.json and source_lint_findings_xctest.json
 //  (XCTest framework only) to the app bundle, which is where
 //  the framework looks for them. It replaces the old Run Script phase, so it needs no
 //  python3 for line numbers and no change to User Script Sandboxing.
@@ -57,6 +58,7 @@ private func linterScript() -> URL {
 private func makeCommands(tool: URL, workDirectory: URL, files: [URL]) throws -> [Command] {
     guard !files.isEmpty else { return [] }
     let indexOut = workDirectory.appendingPathComponent("a11y_source_index.json")
+    let pluginIndexOut = workDirectory.appendingPathComponent("a11y_source_index_plugin.json")
     let lintOut = workDirectory.appendingPathComponent("source_lint_findings.json")
     // Read only by the XCTest framework; the overlay keeps reading source_lint_findings.json.
     let xctestLintOut = workDirectory.appendingPathComponent("source_lint_findings_xctest.json")
@@ -69,11 +71,12 @@ private func makeCommands(tool: URL, workDirectory: URL, files: [URL]) throws ->
             executable: tool,
             arguments: ["build",
                         "--index-out", indexOut.path,
+                        "--plugin-index-out", pluginIndexOut.path,
                         "--lint-out", lintOut.path,
                         "--xctest-lint-out", xctestLintOut.path,
                         "--linter", linter.path,
                         "--"] + files.map(\.path),
             inputFiles: inputs,
-            outputFiles: [indexOut, lintOut, xctestLintOut])
+            outputFiles: [indexOut, pluginIndexOut, lintOut, xctestLintOut])
     ]
 }

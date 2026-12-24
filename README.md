@@ -16,14 +16,14 @@ In Xcode: **File > Add Package Dependencies…** and enter:
 
     https://github.com/BarrierBreak/A11yInspect-iOS-SPM
 
-Pick version `1.7.4` or later, then add **A11yInspect_Accessibility_Framework** to your app target and/or
+Pick version `1.7.5` or later, then add **A11yInspect_Accessibility_Framework** to your app target and/or
 **A11yInspectTestCases** to your test target.
 
 For Swift packages:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM", from: "1.7.4")
+    .package(url: "https://github.com/BarrierBreak/A11yInspect-iOS-SPM", from: "1.7.5")
 ],
 targets: [
     .target(
@@ -157,7 +157,8 @@ nobody to click **Trust & Enable**.
 If your target already has the older Run Script phase that ran `a11y_source_indexer.py`
 and `source_role_linter.py`:
 
-1. Delete that Run Script phase.
+1. Delete that Run Script phase. If it stays, it replaces the plugin's
+   `a11y_source_index.json` with its own older index on every build.
 2. Delete `a11y_source_index.json` and `source_lint_findings.json` from your source folder
    (and from **Copy Bundle Resources**, if they are listed there). The plugin generates them
    now, and Xcode stops with "Multiple commands produce" if both copies are in the bundle.
@@ -169,7 +170,7 @@ and `source_role_linter.py`:
   app's Documents folder (`AccessibilityDB.sqlite` and `A11yInspectTestCases.sqlite`);
   nothing needs to be added to your app.
 - Optional source-analysis results are read from your app bundle if present:
-  `a11y_source_index.json`, `source_lint_findings.json` and (by **A11yInspectTestCases** only)
+  `a11y_source_index.json`, `a11y_source_index_plugin.json`, `source_lint_findings.json` and (by **A11yInspectTestCases** only)
   `source_lint_findings_xctest.json`.
 - Show the floating scan button from one library only. Both libraries hook
   `UIViewController.viewDidAppear` for it, so enabling both buttons in the same process

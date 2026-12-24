@@ -231,6 +231,28 @@ MEMBER_RE = re.compile(
     r"\s*(?:@[A-Za-z]+(?:\([^()]*\))?\s*|(?:public|internal|private|fileprivate|final|open|static|lazy|"
     r"override|mutating|nonisolated)\s+)*(?:var|let|func|init|struct|class|enum|extension|actor)\b"
 )
+# A UIKit segment that is nothing but an SF Symbol: `UIImage(systemName: "map")!`, or a call
+# of a helper that does only that: `symbol("map")`.
+SYMBOL_CONFIGURATION = r'(?:,\s*withConfiguration\s*:(?:[^(){}"]|\([^(){}"]*\))*)?\)\s*!?\s*'
+SYMBOL_SEGMENT_RE = re.compile(r'\s*UIImage\s*\(\s*systemName\s*:\s*"[^" ]+"\s*' + SYMBOL_CONFIGURATION)
+HELPER_SEGMENT_RE = re.compile(
+    r'\s*(?:self\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?"[^" ]+"\s*\)\s*'
+)
+HELPER_BODY_RE = re.compile(
+    r"\s*(?:return\s+)?UIImage\s*\(\s*systemName\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*" + SYMBOL_CONFIGURATION
+)
+HELPER_PARAMETER_RE = re.compile(r"\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*String\s*")
+FUNCTION_RE = re.compile(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+FUNCTION_RESULT_RE = re.compile(r"\s*(?:->[^{}()=;]*)?\{")
+CALLED_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\Z")
+MAKES_SEGMENTS_RE = re.compile(r"\bUISegmentedControl\s*\(\s*items\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+WORD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*:)")
+# Code that may name or change a segment once it is made: all but reading an image's label.
+CHANGES_SEGMENT_RE = re.compile(
+    r"\b(?:subviews|accessibilityElements?|setImage|setAction|insertSegment|removeSegment|removeAllSegments)\b"
+    r"|\bimageForSegment\b(?!\s*\([^()]*\)\s*[?!]?\s*\.\s*accessibilityLabel\b(?!\s*=(?!=)))"
+)
+UIKIT_TABS_RE = re.compile(r"\b(?:UISegmentedControl|UITabBar)\b")
 VIEW_CALL_RE = re.compile(r"\s*(?:AnyView|Text|Image|Label|Button)\s*\(")
 TAB_CALL_RE = re.compile(r"\s*Tab\s*[({]")
 FOR_EACH_RE = re.compile(r"\s*ForEach\b")
@@ -258,7 +280,8 @@ class TabControlReader:
     The tab controls written in one file: each segmented Picker, TabView or custom strip, with
     its items in order and the literals that may be its identifier. A control is recognized by
     its items (`.tag(...)`, `.tabItem {...}`, `Tab(...)`, or an array of views), because an app
-    often builds it with a helper of its own, `segmented(...) { ... }`.
+    often builds it with a helper of its own, `segmented(...) { ... }`. In a file that uses
+    UISegmentedControl or UITabBar, an array given to a call is also read, as "segments".
     """
 
     def __init__(self, lines, representables=frozenset()):
@@ -268,6 +291,8 @@ class TabControlReader:
         # spaces replaced by "x", so brackets match and a blank title still looks blank.
         self.text = []
         self.line_of = []
+        self.functions = None
+        self.changes_segments = None
         self.literals = []  # (position of the closing quote, text)
         self.literal_at = {}  # position of the opening quote: text
         self.parts_of = {}
@@ -517,8 +542,65 @@ class TabControlReader:
                 return False
             inner = block
 
+    def _functions(self):
+        """(parameters, body) of each function in the file, by name; None for one not understood."""
+        if self.functions is None:
+            self.functions = {}
+            text = "".join(self.text)
+            for match in FUNCTION_RE.finditer(text):
+                paren = match.end() - 1
+                close = self.closing.get(paren)
+                result = FUNCTION_RESULT_RE.match(text, close + 1) if close is not None else None
+                body = self.closing.get(result.end() - 1) if result else None
+                self.functions.setdefault(match.group(1), []).append(
+                    (text[paren + 1:close], text[result.end():body]) if body is not None else None)
+        return self.functions
+
+    def _leaves_unnamed(self, open_):
+        """
+        Whether an array of images goes into a segmented control as it is, and nothing touches
+        them after: `UISegmentedControl(items: [...])`, or a function that only passes them on.
+        """
+        if self.changes_segments is None:
+            self.changes_segments = CHANGES_SEGMENT_RE.search("".join(self.text)) is not None
+        close, paren = self.closing[open_], self.parent[open_]
+        if self.changes_segments or not self._slice(close + 1, close + 200).lstrip().startswith((",", ")")):
+            return False
+        called = CALLED_RE.search(self._slice(max(0, paren - 200), paren))
+        if not called:
+            return False
+        if called.group(1) == "UISegmentedControl":
+            return True
+        functions = self._functions().get(called.group(1), [])
+        return bool(functions) and all(f and self._only_makes_segments(*f) for f in functions)
+
+    @staticmethod
+    def _only_makes_segments(parameters, body):
+        made = MAKES_SEGMENTS_RE.findall(body)
+        return (len(made) == 1 and parameters.count("[") == 1
+                and re.search(r"\b" + made[0] + r"\s*:\s*\[", parameters) is not None
+                and WORD_RE.findall(body).count(made[0]) == 1)
+
+    def _bare_symbol(self, part):
+        """The SF Symbol a segment shows with no label, or "" when that is not certain."""
+        written = self._slice(*part)
+        if not SYMBOL_SEGMENT_RE.fullmatch(written):
+            helper = HELPER_SEGMENT_RE.fullmatch(written)
+            functions = self._functions().get(helper.group(1), []) if helper else []
+            if not functions:
+                return ""
+            for function in functions:
+                parameter = HELPER_PARAMETER_RE.fullmatch(function[0]) if function else None
+                body = HELPER_BODY_RE.fullmatch(function[1]) if function else None
+                if not parameter or not body or parameter.group(1) != body.group(1):
+                    return ""
+        return self.literal_at.get(part[0] + written.index('"'), "")
+
     def groups(self):
         found = {}
+        # Kept apart: one inside a Picker's ForEach must not hide the Picker.
+        segments = {}
+        uses_uikit_tabs = UIKIT_TABS_RE.search("".join(self.text)) is not None
         for open_ in sorted(self.closing):
             if self.text[open_] == "{":
                 parts = self._parts(open_, "\n;")
@@ -533,16 +615,21 @@ class TabControlReader:
                 found[open_] = (kind, [item for _, item in items] if complete else [])
             elif self.text[open_] == "[" and self._is_outer_array(open_):
                 parts = self._parts(open_, ",")
-                if len(parts) > 1 and all(VIEW_CALL_RE.match(self._opening_text(part)) for part in parts):
-                    found[open_] = ("list", [{
+                if len(parts) < 2:
+                    continue
+                is_list = all(VIEW_CALL_RE.match(self._opening_text(part)) for part in parts)
+                if is_list or uses_uikit_tabs and self.text[self.parent[open_]] == "(":
+                    bare = not is_list and self._leaves_unnamed(open_)
+                    symbols = [self._bare_symbol(part) if bare else "" for part in parts]
+                    (found if is_list else segments)[open_] = ("list" if is_list else "segments", [{
                         "line": self.line_of[part[0]],
                         "image": DRAWS_IMAGE_RE.search(self._slice(*part)) is not None,
-                        "symbol": "",
+                        "symbol": symbol,
                         "isText": False,
                         "title": "",
-                        "unnamedSymbol": False,
+                        "unnamedSymbol": symbol != "",
                         "emptyLabel": False,
-                    } for part in parts])
+                    } for part, symbol in zip(parts, symbols)])
         # A Picker whose items have no tag, which a ForEach's don't need: only that it is there.
         known = sorted(found)
         for open_, close in self.closing.items():
@@ -555,8 +642,8 @@ class TabControlReader:
                 found[match.end() - 1] = ("uikit", [])
 
         groups = []
-        for open_ in sorted(found):
-            kind, items = found[open_]
+        for open_ in sorted({**found, **segments}):
+            kind, items = found.get(open_) or segments[open_]
             block, statement = self._enclosing_statement(open_)
             if statement is None:
                 continue
@@ -565,7 +652,7 @@ class TabControlReader:
             if block in found and WRAPPER_RE.match(opening):
                 continue
             ids = self._identifiers(open_, found)
-            if kind in ("list", "uikit") and not ids:
+            if kind in ("list", "segments", "uikit") and not ids:
                 continue
             groups.append({
                 "line": self.line_of[open_], "kind": kind,
